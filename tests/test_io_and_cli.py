@@ -206,6 +206,55 @@ def test_mocked_pipeline_end_to_end() -> None:
     assert stage2["image_x_end_pap"].shape == (1, 3, 64, 64)
 
 
+def test_vram_direct_gpu_load_and_memory_config() -> None:
+    torch = pytest.importorskip("torch")
+    from papify.utils.vram import DeviceInfo, configure_pipeline_memory, should_direct_load_gpu
+
+    t4 = DeviceInfo(device="cuda", dtype=torch.float16, vram_gb=15.0, low_vram=True, device_name="Tesla T4")
+    small = DeviceInfo(device="cuda", dtype=torch.float16, vram_gb=8.0, low_vram=True, device_name="RTX 3070")
+    cuda1 = DeviceInfo(device="cuda:1", dtype=torch.float16, vram_gb=15.0, low_vram=False, device_name="Tesla T4")
+    cpu = DeviceInfo(device="cpu", dtype=torch.float32, vram_gb=None, low_vram=False, device_name="CPU")
+    mps = DeviceInfo(device="mps", dtype=torch.float32, vram_gb=None, low_vram=False, device_name="Apple MPS")
+
+    assert should_direct_load_gpu(t4, use_t5=False) is True
+    assert should_direct_load_gpu(t4, use_t5=True) is False
+    assert should_direct_load_gpu(small, use_t5=False) is False
+    assert should_direct_load_gpu(cuda1, use_t5=False) is False
+    assert should_direct_load_gpu(cpu, use_t5=False) is False
+    assert should_direct_load_gpu(mps, use_t5=False) is False
+
+    class _MockVAE:
+        def __init__(self) -> None:
+            self.slicing = False
+            self.tiling = False
+
+        def enable_slicing(self) -> None:
+            self.slicing = True
+
+        def enable_tiling(self) -> None:
+            self.tiling = True
+
+    class _MockPipe:
+        def __init__(self) -> None:
+            self.offloaded = False
+            self.vae = _MockVAE()
+
+        def enable_model_cpu_offload(self) -> None:
+            self.offloaded = True
+
+    p_direct = _MockPipe()
+    configure_pipeline_memory(p_direct, t4, already_on_device=True)
+    assert p_direct.offloaded is False
+    assert p_direct.vae.slicing is True
+    assert p_direct.vae.tiling is True
+
+    p_offload = _MockPipe()
+    configure_pipeline_memory(p_offload, small, already_on_device=False)
+    assert p_offload.offloaded is True
+    assert p_offload.vae.slicing is True
+    assert p_offload.vae.tiling is True
+
+
 def test_cli_parser_v1_scope() -> None:
     parser = build_parser()
 

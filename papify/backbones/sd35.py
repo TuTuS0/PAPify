@@ -7,6 +7,7 @@ Hugging Face gated-repo auth messaging) is isolated here.
 
 from __future__ import annotations
 
+import gc
 import inspect
 import os
 from collections.abc import Callable, Sequence
@@ -16,7 +17,12 @@ import torch
 
 from papify.core.config import DEFAULT_MODEL_ID, SkipLayerConfig
 from papify.core.sampler import ModelSamplingDiscreteFlow
-from papify.utils.vram import DeviceInfo, configure_pipeline_memory, detect_device
+from papify.utils.vram import (
+    DeviceInfo,
+    configure_pipeline_memory,
+    detect_device,
+    should_direct_load_gpu,
+)
 
 DEFAULT_VAE_SCALE = 1.5305
 DEFAULT_VAE_SHIFT = 0.0609
@@ -160,18 +166,31 @@ class SD35Backbone:
 
         device_info = detect_device(preferred=device, low_vram=low_vram)
         token = hf_token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        direct_gpu = should_direct_load_gpu(device_info, use_t5=use_t5)
 
         load_kwargs: dict[str, Any] = {
             "torch_dtype": device_info.dtype,
+            "low_cpu_mem_usage": True,
+            "use_safetensors": True,
         }
+        if direct_gpu:
+            load_kwargs["device_map"] = "cuda"
         if not use_t5:
             load_kwargs["text_encoder_3"] = None
             load_kwargs["tokenizer_3"] = None
         if token:
             load_kwargs["token"] = token
 
+        gc.collect()
         try:
-            pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
+            try:
+                pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
+            except (TypeError, NotImplementedError) as exc:
+                if not direct_gpu or "device_map" not in str(exc).lower():
+                    raise
+                load_kwargs.pop("device_map", None)
+                direct_gpu = False
+                pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
         except Exception as exc:
             if _is_gated_auth_error(exc):
                 raise RuntimeError(
@@ -181,7 +200,8 @@ class SD35Backbone:
                 ) from exc
             raise
 
-        configure_pipeline_memory(pipe, device_info)
+        configure_pipeline_memory(pipe, device_info, already_on_device=direct_gpu)
+        gc.collect()
         return cls(pipe=pipe, device_info=device_info, model_id=model_id, use_t5=use_t5)
 
     @property
@@ -233,7 +253,8 @@ class SD35Backbone:
         }
         if not self.use_t5:
             encode_kwargs["max_sequence_length"] = 77
-        prompt_embeds, neg_prompt_embeds, pooled, neg_pooled = self.pipe.encode_prompt(**encode_kwargs)
+        with torch.no_grad():
+            prompt_embeds, neg_prompt_embeds, pooled, neg_pooled = self.pipe.encode_prompt(**encode_kwargs)
         prompt_embeds = self._pad_missing_t5(prompt_embeds)  # (B, L, D)
         neg_prompt_embeds = self._pad_missing_t5(neg_prompt_embeds)  # (B, L, D)
         return prompt_embeds, pooled, neg_prompt_embeds, neg_pooled

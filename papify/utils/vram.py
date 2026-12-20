@@ -9,6 +9,7 @@ from typing import Any
 import torch
 
 LOW_VRAM_THRESHOLD_GB = 10.0
+DIRECT_GPU_LOAD_MIN_VRAM_GB = 12.0
 
 
 @dataclass(frozen=True)
@@ -76,13 +77,29 @@ def detect_device(
     )
 
 
-def configure_pipeline_memory(pipe: Any, device_info: DeviceInfo) -> None:
+def should_direct_load_gpu(device_info: DeviceInfo, *, use_t5: bool = False) -> bool:
+    """Return True when weights fit comfortably in GPU VRAM to avoid CPU RAM OOM."""
+    return (
+        device_info.device == "cuda"
+        and not use_t5
+        and device_info.vram_gb is not None
+        and device_info.vram_gb >= DIRECT_GPU_LOAD_MIN_VRAM_GB
+    )
+
+
+def configure_pipeline_memory(
+    pipe: Any,
+    device_info: DeviceInfo,
+    *,
+    already_on_device: bool = False,
+) -> None:
     """Enable CPU offloading (CUDA default) and VAE slicing/tiling in low-VRAM mode."""
     if device_info.device.startswith("cuda"):
-        if hasattr(pipe, "enable_model_cpu_offload"):
-            pipe.enable_model_cpu_offload()
-        else:
-            pipe.to(device_info.device)
+        if not already_on_device:
+            if hasattr(pipe, "enable_model_cpu_offload"):
+                pipe.enable_model_cpu_offload()
+            else:
+                pipe.to(device_info.device)
         if device_info.low_vram:
             vae = getattr(pipe, "vae", None)
             if vae is not None:
