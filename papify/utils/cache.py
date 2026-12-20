@@ -1,13 +1,37 @@
-"""Thread-safe lazy cache with background preloading and status tracking."""
+"""Thread-safe lazy cache with background preloading, status tracking, and global cleanup."""
 
 from __future__ import annotations
 
+import gc
 import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
 CacheKey = tuple[str, bool, bool | None, str | None]
+
+_REGISTRY_LOCK = threading.Lock()
+_REGISTERED_CACHES: list[PipelineCache] = []
+
+
+def _try_flush_vram() -> None:
+    """Release Python garbage and flush CUDA VRAM when PyTorch is available."""
+    gc.collect()
+    try:
+        from papify.utils.vram import flush_vram
+    except ImportError:
+        return
+    flush_vram()
+
+
+def release_all_caches() -> None:
+    """Drop every registered PipelineCache's model weights and flush GPU VRAM."""
+    with _REGISTRY_LOCK:
+        caches = list(_REGISTERED_CACHES)
+        _REGISTERED_CACHES.clear()
+    for cache in caches:
+        cache.clear()
+    _try_flush_vram()
 
 
 class PipelineCache:
@@ -23,6 +47,21 @@ class PipelineCache:
         self._error: str | None = None
         self._started_at: float | None = None
         self._loading_key: CacheKey | None = None
+        with _REGISTRY_LOCK:
+            _REGISTERED_CACHES.append(self)
+
+    def clear(self) -> None:
+        """Unload the cached pipeline and release GPU memory."""
+        with self._lock:
+            self._pipeline = None
+            self._key = None
+            with self._state_lock:
+                self._status = "idle"
+                self._message = ""
+                self._error = None
+                self._started_at = None
+                self._loading_key = None
+        _try_flush_vram()
 
     def set_waiting_token(
         self,
@@ -77,11 +116,9 @@ class PipelineCache:
                 return self._pipeline
 
             if self._pipeline is not None:
-                from papify.utils.vram import flush_vram
-
                 self._pipeline = None
                 self._key = None
-                flush_vram()
+                _try_flush_vram()
 
             with self._state_lock:
                 self._status = "loading"

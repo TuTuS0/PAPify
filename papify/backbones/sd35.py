@@ -7,7 +7,6 @@ Hugging Face gated-repo auth messaging) is isolated here.
 
 from __future__ import annotations
 
-import gc
 import inspect
 import os
 from collections.abc import Callable, Sequence
@@ -21,11 +20,13 @@ from papify.utils.vram import (
     DeviceInfo,
     configure_pipeline_memory,
     detect_device,
+    flush_vram,
     should_direct_load_gpu,
 )
 
 DEFAULT_VAE_SCALE = 1.5305
 DEFAULT_VAE_SHIFT = 0.0609
+SPLIT_CFG_MIN_LATENT_PIXELS = 128 * 128
 
 CondBundle = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
@@ -35,6 +36,20 @@ def _is_gated_auth_error(exc: BaseException) -> bool:
     message = str(exc).lower()
     markers = ("gatedrepo", "401", "403", "unauthorized", "access to model", "restricted")
     return any(m in name or m in message for m in markers)
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return "out of memory" in message and "cuda" in message
+
+
+def _strip_accelerate_hooks(module: Any) -> None:
+    try:
+        from accelerate.hooks import remove_hook_from_module
+
+        remove_hook_from_module(module, recurse=True)
+    except Exception:
+        pass
 
 
 class DiffusersSD3Denoiser:
@@ -51,6 +66,7 @@ class DiffusersSD3Denoiser:
         cfg_scale: float,
         steps: int,
         skip_layer_config: SkipLayerConfig | None = None,
+        split_cfg: bool = False,
     ) -> None:
         self.transformer = transformer
         self.sampling = sampling
@@ -61,6 +77,7 @@ class DiffusersSD3Denoiser:
         self.cfg_scale = float(cfg_scale)
         self.steps = int(steps)
         self.skip_layer_config = skip_layer_config
+        self.split_cfg = bool(split_cfg)
         self.step = 0
 
         sig = inspect.signature(transformer.forward)
@@ -97,18 +114,30 @@ class DiffusersSD3Denoiser:
     def __call__(self, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
         """Predict clean latent x0 from noisy latent x and batch sigma."""
         timestep = self.sampling.timestep(sigma).float()  # (B,)
-        x_pair = torch.cat([x, x], dim=0)  # (B, 16, H/8, W/8) -> (2B, 16, H/8, W/8)
-        t_pair = torch.cat([timestep, timestep], dim=0)  # (B,) -> (2B,)
-        emb_pair = torch.cat([self.prompt_embeds, self.negative_prompt_embeds], dim=0)  # (2B, L, D)
-        pool_pair = torch.cat([self.pooled_prompt_embeds, self.negative_pooled_prompt_embeds], dim=0)  # (2B, 2048)
+        use_split_cfg = self.split_cfg and (x.shape[-2] * x.shape[-1] >= SPLIT_CFG_MIN_LATENT_PIXELS)
 
-        vel_pair = self._forward_velocity(x_pair, t_pair, emb_pair, pool_pair)  # (2B, 16, H/8, W/8)
-        denoised_pair = self.sampling.calculate_denoised(
-            torch.cat([sigma, sigma], dim=0).float(),  # (B,) -> (2B,)
-            vel_pair,
-            x_pair.float(),
-        )  # (2B, 16, H/8, W/8)
-        pos_out, neg_out = denoised_pair.chunk(2, dim=0)  # (2B, 16, H/8, W/8) -> (B, 16, H/8, W/8), (B, 16, H/8, W/8)
+        if use_split_cfg:
+            # Run positive and negative branches sequentially at 1024x1024 to halve peak activation VRAM.
+            vel_pos = self._forward_velocity(x, timestep, self.prompt_embeds, self.pooled_prompt_embeds)  # (B, 16, H/8, W/8)
+            pos_out = self.sampling.calculate_denoised(sigma.float(), vel_pos, x.float())  # (B, 16, H/8, W/8)
+            vel_neg = self._forward_velocity(
+                x, timestep, self.negative_prompt_embeds, self.negative_pooled_prompt_embeds
+            )  # (B, 16, H/8, W/8)
+            neg_out = self.sampling.calculate_denoised(sigma.float(), vel_neg, x.float())  # (B, 16, H/8, W/8)
+        else:
+            x_pair = torch.cat([x, x], dim=0)  # (B, 16, H/8, W/8) -> (2B, 16, H/8, W/8)
+            t_pair = torch.cat([timestep, timestep], dim=0)  # (B,) -> (2B,)
+            emb_pair = torch.cat([self.prompt_embeds, self.negative_prompt_embeds], dim=0)  # (2B, L, D)
+            pool_pair = torch.cat([self.pooled_prompt_embeds, self.negative_pooled_prompt_embeds], dim=0)  # (2B, 2048)
+
+            vel_pair = self._forward_velocity(x_pair, t_pair, emb_pair, pool_pair)  # (2B, 16, H/8, W/8)
+            denoised_pair = self.sampling.calculate_denoised(
+                torch.cat([sigma, sigma], dim=0).float(),  # (B,) -> (2B,)
+                vel_pair,
+                x_pair.float(),
+            )  # (2B, 16, H/8, W/8)
+            pos_out, neg_out = denoised_pair.chunk(2, dim=0)  # (2B, 16, H/8, W/8) -> (B, 16, H/8, W/8), (B, 16, H/8, W/8)
+
         scaled = neg_out + (pos_out - neg_out) * self.cfg_scale  # (B, 16, H/8, W/8)
 
         slg = self.skip_layer_config
@@ -146,11 +175,28 @@ class SD35Backbone:
         device_info: DeviceInfo | None = None,
         model_id: str = DEFAULT_MODEL_ID,
         use_t5: bool = False,
+        offload_text_encoders: bool = False,
     ) -> None:
         self.pipe = pipe
         self.device_info = device_info if device_info is not None else detect_device(preferred="cpu")
         self.model_id = model_id
         self.use_t5 = bool(use_t5)
+        self._offload_text_encoders = bool(offload_text_encoders)
+
+    def _text_encoders(self) -> list[Any]:
+        encoders: list[Any] = []
+        for attr in ("text_encoder", "text_encoder_2", "text_encoder_3"):
+            enc = getattr(self.pipe, attr, None)
+            if enc is not None:
+                encoders.append(enc)
+        return encoders
+
+    def _move_text_encoders(self, target_device: str | torch.device, *, strip_hooks: bool = False) -> None:
+        for enc in self._text_encoders():
+            if strip_hooks:
+                _strip_accelerate_hooks(enc)
+            if hasattr(enc, "to"):
+                enc.to(target_device)
 
     @classmethod
     def from_pretrained(
@@ -161,7 +207,7 @@ class SD35Backbone:
         use_t5: bool = False,
         hf_token: str | None = None,
     ) -> SD35Backbone:
-        """Load SD 3.5 Medium from Hugging Face Hub with FP16 and CPU offloading."""
+        """Load SD 3.5 Medium from Hugging Face Hub with FP16 and VRAM-safe offloading."""
         from diffusers import StableDiffusion3Pipeline
 
         device_info = detect_device(preferred=device, low_vram=low_vram)
@@ -181,13 +227,18 @@ class SD35Backbone:
         if token:
             load_kwargs["token"] = token
 
-        gc.collect()
+        flush_vram()
         try:
             try:
                 pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
-            except (TypeError, NotImplementedError) as exc:
-                if not direct_gpu or "device_map" not in str(exc).lower():
+            except (TypeError, NotImplementedError, RuntimeError) as exc:
+                retry_cpu_offload = direct_gpu and (
+                    (isinstance(exc, (TypeError, NotImplementedError)) and "device_map" in str(exc).lower())
+                    or _is_cuda_oom(exc)
+                )
+                if not retry_cpu_offload:
                     raise
+                flush_vram()
                 load_kwargs.pop("device_map", None)
                 direct_gpu = False
                 pipe = StableDiffusion3Pipeline.from_pretrained(model_id, **load_kwargs)
@@ -201,11 +252,23 @@ class SD35Backbone:
             raise
 
         configure_pipeline_memory(pipe, device_info, already_on_device=direct_gpu)
-        gc.collect()
-        return cls(pipe=pipe, device_info=device_info, model_id=model_id, use_t5=use_t5)
+        backbone = cls(
+            pipe=pipe,
+            device_info=device_info,
+            model_id=model_id,
+            use_t5=use_t5,
+            offload_text_encoders=direct_gpu,
+        )
+        if direct_gpu:
+            # Keep ~1.64 GiB of CLIP encoders off VRAM during diffusion & VAE decoding.
+            backbone._move_text_encoders("cpu", strip_hooks=True)
+        flush_vram()
+        return backbone
 
     @property
     def execution_device(self) -> torch.device:
+        if self._offload_text_encoders or self.device_info.device.startswith("cuda"):
+            return torch.device(self.device_info.device)
         exec_dev = getattr(self.pipe, "_execution_device", None)
         if exec_dev is not None:
             return torch.device(exec_dev)
@@ -253,8 +316,15 @@ class SD35Backbone:
         }
         if not self.use_t5:
             encode_kwargs["max_sequence_length"] = 77
-        with torch.no_grad():
-            prompt_embeds, neg_prompt_embeds, pooled, neg_pooled = self.pipe.encode_prompt(**encode_kwargs)
+        if self._offload_text_encoders:
+            self._move_text_encoders(self.execution_device)
+        try:
+            with torch.no_grad():
+                prompt_embeds, neg_prompt_embeds, pooled, neg_pooled = self.pipe.encode_prompt(**encode_kwargs)
+        finally:
+            if self._offload_text_encoders:
+                self._move_text_encoders("cpu")
+                flush_vram()
         prompt_embeds = self._pad_missing_t5(prompt_embeds)  # (B, L, D)
         neg_prompt_embeds = self._pad_missing_t5(neg_prompt_embeds)  # (B, L, D)
         return prompt_embeds, pooled, neg_prompt_embeds, neg_pooled
@@ -280,6 +350,7 @@ class SD35Backbone:
             cfg_scale=cfg_scale,
             steps=steps,
             skip_layer_config=skip_layer_config if stage == 1 else None,
+            split_cfg=bool(self.device_info.low_vram),
         )
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:

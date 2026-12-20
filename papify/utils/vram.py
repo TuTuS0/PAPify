@@ -113,7 +113,9 @@ def configure_pipeline_memory(
 
 
 def flush_vram() -> None:
-    """Release cached GPU memory if CUDA is available."""
+    """Release Python garbage and cached GPU memory (including IPC handles) if CUDA is available."""
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()

@@ -34,7 +34,7 @@ from papify.palettes.presets import (
     parse_hex_palette,
     render_palette_swatch,
 )
-from papify.utils.cache import PipelineCache
+from papify.utils.cache import PipelineCache, release_all_caches
 from papify.utils.io import export_batch_zip, export_pixel_art, save_gif, slugify, upscale_nearest
 
 GRID_CHOICES: list[str] = ["32×32", "48×48", "64×64", "128×128"]
@@ -490,11 +490,13 @@ def build_app(
     """Build and return the Gradio 5+ Blocks application (3 V1 tabs only)."""
     import gradio as gr
 
+    preload_enabled = bool(auto_preload) and not bool(os.environ.get("SPACE_ID"))
+    if preload_enabled:
+        release_all_caches()
     cache = PipelineCache()
     export_root = Path(tempfile.mkdtemp(prefix="papify_ui_"))
     has_image_slider = hasattr(gr, "ImageSlider")
     initial_token = detect_hf_token(hf_token)
-    preload_enabled = bool(auto_preload) and not bool(os.environ.get("SPACE_ID"))
 
     if preload_enabled:
         if initial_token is not None:

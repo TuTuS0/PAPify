@@ -282,72 +282,76 @@ class PAPifyPipeline:
         grid_dims = (int(cfg.width) // pixel_size, int(cfg.height) // pixel_size)  # type: ignore[arg-type]
 
         seeds = _resolve_seeds(cfg.seed, cfg.seed_mode, len(prompt_list))
-        cond = self.backbone.encode_prompts(prompt_list, negative_prompt=cfg.negative_prompt)
-
         cb1 = (lambda step, total: stage_callback("stage1", step, total)) if stage_callback else None
         cb2 = (lambda step, total: stage_callback("stage2", step, total)) if stage_callback else None
 
-        image_x0 = self.run_stage1(
-            prompts=prompt_list,
-            config=cfg,
-            seeds=seeds,
-            cond=cond,
-            progress=progress,
-            step_callback=cb1,
-        )  # (B, 3, H, W)
-        stage2 = self.run_stage2(
-            image_x0=image_x0,
-            prompts=prompt_list,
-            config=cfg,
-            seeds=seeds,
-            cond=cond,
-            progress=progress,
-            step_callback=cb2,
-        )
-
-        image_x0_cpu = image_x0.detach().cpu()  # (B, 3, H, W)
-        batch_palette = stage2["batch_palette"]
         outputs: list[PAPifyOutput] = []
+        try:
+            flush_vram()
+            cond = self.backbone.encode_prompts(prompt_list, negative_prompt=cfg.negative_prompt)
 
-        for idx in range(len(prompt_list)):
-            final_pil = tensor_to_pil(stage2["image_x_end_pap"][idx : idx + 1])  # (1, 3, H, W) -> PIL
-            native_pil = to_native_pixel_art(final_pil, pixel_size=pixel_size)
-
-            if is_palette_batch(batch_palette):
-                pal_i: list[RGBColor] | None = batch_palette[idx]
-            elif batch_palette is None:
-                pal_i = None
-            else:
-                pal_i = [(int(c[0]), int(c[1]), int(c[2])) for c in batch_palette]
-
-            gif_pred_pil = (
-                [tensor_to_pil(frame[idx : idx + 1]) for frame in stage2["gif_pred"]]
-                if cfg.record_gif
-                else []
+            image_x0 = self.run_stage1(
+                prompts=prompt_list,
+                config=cfg,
+                seeds=seeds,
+                cond=cond,
+                progress=progress,
+                step_callback=cb1,
+            )  # (B, 3, H, W)
+            flush_vram()
+            stage2 = self.run_stage2(
+                image_x0=image_x0,
+                prompts=prompt_list,
+                config=cfg,
+                seeds=seeds,
+                cond=cond,
+                progress=progress,
+                step_callback=cb2,
             )
-            gif_noisy_pil = (
-                [tensor_to_pil(frame[idx : idx + 1]) for frame in stage2["gif_noisy"]]
-                if cfg.record_gif
-                else []
-            )
 
-            outputs.append(
-                PAPifyOutput(
-                    image=final_pil,
-                    native_image=native_pil,
-                    seed=seeds[idx],
-                    palette=pal_i,
-                    grid_size=grid_dims,
-                    pixel_size=pixel_size,
-                    x0=tensor_to_pil(image_x0_cpu[idx : idx + 1]) if cfg.save_intermediates else None,
-                    x0_pap=tensor_to_pil(stage2["image_x0_pap"][idx : idx + 1]) if cfg.save_intermediates else None,
-                    x_end=tensor_to_pil(stage2["image_x_end"][idx : idx + 1]) if cfg.save_intermediates else None,
-                    gif_pred=gif_pred_pil,
-                    gif_noisy=gif_noisy_pil,
+            image_x0_cpu = image_x0.detach().cpu()  # (B, 3, H, W)
+            batch_palette = stage2["batch_palette"]
+
+            for idx in range(len(prompt_list)):
+                final_pil = tensor_to_pil(stage2["image_x_end_pap"][idx : idx + 1])  # (1, 3, H, W) -> PIL
+                native_pil = to_native_pixel_art(final_pil, pixel_size=pixel_size)
+
+                if is_palette_batch(batch_palette):
+                    pal_i: list[RGBColor] | None = batch_palette[idx]
+                elif batch_palette is None:
+                    pal_i = None
+                else:
+                    pal_i = [(int(c[0]), int(c[1]), int(c[2])) for c in batch_palette]
+
+                gif_pred_pil = (
+                    [tensor_to_pil(frame[idx : idx + 1]) for frame in stage2["gif_pred"]]
+                    if cfg.record_gif
+                    else []
                 )
-            )
+                gif_noisy_pil = (
+                    [tensor_to_pil(frame[idx : idx + 1]) for frame in stage2["gif_noisy"]]
+                    if cfg.record_gif
+                    else []
+                )
 
-        flush_vram()
+                outputs.append(
+                    PAPifyOutput(
+                        image=final_pil,
+                        native_image=native_pil,
+                        seed=seeds[idx],
+                        palette=pal_i,
+                        grid_size=grid_dims,
+                        pixel_size=pixel_size,
+                        x0=tensor_to_pil(image_x0_cpu[idx : idx + 1]) if cfg.save_intermediates else None,
+                        x0_pap=tensor_to_pil(stage2["image_x0_pap"][idx : idx + 1]) if cfg.save_intermediates else None,
+                        x_end=tensor_to_pil(stage2["image_x_end"][idx : idx + 1]) if cfg.save_intermediates else None,
+                        gif_pred=gif_pred_pil,
+                        gif_noisy=gif_noisy_pil,
+                    )
+                )
+        finally:
+            flush_vram()
+
         return outputs
 
     def generate_one(

@@ -260,6 +260,84 @@ def test_vram_direct_gpu_load_and_memory_config() -> None:
     assert p_offload.vae.tiling is True
 
 
+def test_split_cfg_and_text_encoder_offload() -> None:
+    torch = pytest.importorskip("torch")
+    from papify.backbones.sd35 import DiffusersSD3Denoiser, SD35Backbone
+    from papify.core.sampler import ModelSamplingDiscreteFlow
+    from papify.utils.vram import DeviceInfo
+
+    class _CountingTransformer:
+        dtype = torch.float32
+
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+
+        def forward(
+            self,
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            pooled_projections,
+            return_dict: bool = False,
+        ):
+            del timestep, pooled_projections, return_dict
+            self.batch_sizes.append(int(hidden_states.shape[0]))
+            vel = encoder_hidden_states.mean(dim=(1, 2)).view(-1, 1, 1, 1).expand_as(hidden_states)  # (N, 16, H, W)
+            return (vel,)
+
+        def __call__(self, *args, **kwargs):
+            return self.forward(*args, **kwargs)
+
+    sampling = ModelSamplingDiscreteFlow(shift=3.0)
+    x = torch.randn((1, 16, 128, 128), dtype=torch.float32)  # (1, 16, 128, 128)
+    sigma = torch.tensor([0.5], dtype=torch.float32)  # (1,)
+    pos_emb = torch.full((1, 4, 8), 1.0, dtype=torch.float32)  # (1, 4, 8)
+    neg_emb = torch.full((1, 4, 8), -0.5, dtype=torch.float32)  # (1, 4, 8)
+    pooled = torch.zeros((1, 2048), dtype=torch.float32)  # (1, 2048)
+
+    tr_batched = _CountingTransformer()
+    d_batched = DiffusersSD3Denoiser(tr_batched, sampling, pos_emb, pooled, neg_emb, pooled, 5.0, 50, split_cfg=False)
+    out_batched = d_batched(x, sigma)  # (1, 16, 128, 128)
+
+    tr_split = _CountingTransformer()
+    d_split = DiffusersSD3Denoiser(tr_split, sampling, pos_emb, pooled, neg_emb, pooled, 5.0, 50, split_cfg=True)
+    out_split = d_split(x, sigma)  # (1, 16, 128, 128)
+
+    assert tr_batched.batch_sizes == [2]
+    assert tr_split.batch_sizes == [1, 1]
+    assert torch.allclose(out_batched, out_split, atol=1e-6)
+
+    class _MockEncoder:
+        def __init__(self) -> None:
+            self.moves: list[str] = []
+
+        def to(self, device):
+            self.moves.append(str(device))
+            return self
+
+    class _MockPipe:
+        def __init__(self) -> None:
+            self._execution_device = torch.device("cpu")
+            self.text_encoder = _MockEncoder()
+            self.text_encoder_2 = _MockEncoder()
+            self.text_encoder_3 = None
+
+        def encode_prompt(self, prompt, **kwargs):
+            del kwargs
+            b = len(prompt)
+            emb = torch.zeros((b, 77, 4096), dtype=torch.float32)  # (B, 77, 4096)
+            pool = torch.zeros((b, 2048), dtype=torch.float32)  # (B, 2048)
+            return emb, emb.clone(), pool, pool.clone()
+
+    mock_pipe = _MockPipe()
+    dev = DeviceInfo(device="cuda", dtype=torch.float16, vram_gb=15.0, low_vram=True, device_name="Tesla T4")
+    backbone = SD35Backbone(pipe=mock_pipe, device_info=dev, use_t5=False, offload_text_encoders=True)
+    assert backbone.execution_device == torch.device("cuda")
+    backbone.encode_prompts(["a tiny slime"])
+    assert mock_pipe.text_encoder.moves == ["cuda", "cpu"]
+    assert mock_pipe.text_encoder_2.moves == ["cuda", "cpu"]
+
+
 def test_cli_parser_v1_scope() -> None:
     parser = build_parser()
 

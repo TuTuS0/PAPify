@@ -248,6 +248,20 @@ def test_pipeline_cache_preload_lifecycle() -> None:
     assert err_snap["error"] == "boom"
     assert err_cache.is_ready() is False
 
+    # Clear and global release reset state and drop pipelines.
+    from papify.utils.cache import release_all_caches
+
+    cache.clear()
+    assert cache.is_ready() is False
+    assert cache.get_status()["status"] == "idle"
+
+    c2 = PipelineCache()
+    c2.get("model-c", loader=lambda **kw: object())
+    assert c2.is_ready() is True
+    release_all_caches()
+    assert c2.is_ready() is False
+    assert c2.get_status()["status"] == "idle"
+
 
 def test_render_model_status_html() -> None:
     assert app.render_model_status_html("idle", "") == ""
