@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "papify"
+version = "0.1.0"
+description = "Training-free diffusion for grid- and palette-accurate pixel art (arXiv:2611.40102v1)."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Arthus de Senneville" },
+    { name = "Adhemar de Senneville" },
+]
+keywords = ["pixel-art", "diffusion", "stable-diffusion-3.5", "training-free", "gamedev"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.1.0",
+    "diffusers>=0.31.0",
+    "transformers>=4.44.0",
+    "accelerate>=0.33.0",
+    "safetensors>=0.4.3",
+    "huggingface-hub>=0.24.0",
+    "sentencepiece>=0.2.0",
+    "protobuf>=3.20.0",
+    "pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66.0",
+    "gradio>=5.0.0",
+]
+
+[project.optional-dependencies]
+ui = ["gradio>=5.0.0"]
+api = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.7.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+all = ["papify[ui,api,dev]"]
+
+[project.scripts]
+papify = "papify.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/TuTuS0/PAPify"
+Repository = "https://github.com/TuTuS0/PAPify"
+Paper = "https://arxiv.org/abs/2611.40102"
+
+[tool.setuptools.packages.find]
+include = ["papify*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

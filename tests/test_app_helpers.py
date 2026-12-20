@@ -1,0 +1,203 @@
+"""Lightweight unit tests for app.py pure-Python helpers and V1 3-tab structure."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+import app
+
+
+def test_grid_and_upscale_helpers() -> None:
+    assert app.parse_grid_choice("32×32") == 32
+    assert app.parse_grid_choice("48x48") == 48
+    assert app.parse_grid_choice("64×64") == 64
+    assert app.parse_grid_choice("128×128") == 128
+
+    assert app.preset_defaults_for_grid("32×32") == (16, 10, 24.0)
+    assert app.preset_defaults_for_grid("48×48") == (8, 10, 12.0)
+    assert app.preset_defaults_for_grid("64×64") == (8, 16, 12.0)
+    assert app.preset_defaults_for_grid("128×128") == (8, 32, 12.0)
+
+    assert app.parse_upscale_choice("×4") == 4
+    assert app.parse_upscale_choice("×8") == 8
+    assert app.parse_upscale_choice("×16") == 16
+
+    with pytest.raises(ValueError):
+        app.parse_grid_choice("99×99")
+
+
+def test_resolve_ui_palette_modes(tmp_path: Path) -> None:
+    assert app.resolve_ui_palette(app.COLOR_MODE_UNCONSTRAINED, 16, "PICO-8") is None
+    assert app.resolve_ui_palette(app.COLOR_MODE_AUTO, 12, "PICO-8") == 12
+
+    pico = app.resolve_ui_palette(app.COLOR_MODE_FIXED, 16, "PICO-8")
+    assert isinstance(pico, list) and len(pico) == 16
+
+    gb = app.resolve_ui_palette(app.COLOR_MODE_FIXED, 4, "GameBoy 4")
+    assert isinstance(gb, list) and len(gb) == 4
+
+    custom = app.resolve_ui_palette(
+        app.COLOR_MODE_FIXED,
+        16,
+        app.CUSTOM_PALETTE_LABEL,
+        custom_hex="#000000, #ff0077, #ffffff",
+    )
+    assert custom == [(0, 0, 0), (255, 0, 119), (255, 255, 255)]
+
+    pal_file = tmp_path / "mini.pal"
+    pal_file.write_text("JASC-PAL\n0100\n2\n10 20 30\n200 210 220\n", encoding="utf-8")
+    loaded = app.resolve_ui_palette(
+        app.COLOR_MODE_FIXED,
+        16,
+        app.CUSTOM_PALETTE_LABEL,
+        palette_file=pal_file,
+    )
+    assert loaded == [(10, 20, 30), (200, 210, 220)]
+
+
+def test_build_ui_config_and_batch_prompts() -> None:
+    cfg = app.build_ui_config(
+        grid_label="64×64",
+        color_mode=app.COLOR_MODE_FIXED,
+        num_colors=16,
+        palette_choice="Sweetie-16",
+        seed=7,
+    )
+    assert (cfg.width, cfg.height, cfg.pixel_size, cfg.seed) == (512, 512, 8, 7)
+    assert cfg.save_intermediates is True
+    assert isinstance(cfg.palette, list) and len(cfg.palette) == 16
+
+    assert app.parse_batch_prompts("  castle  \n\nforest\n  knight ") == ["castle", "forest", "knight"]
+    with pytest.raises(ValueError):
+        app.parse_batch_prompts("   \n\n ")
+
+
+def test_select_comparison_pair() -> None:
+    x0 = Image.new("RGB", (8, 8), (10, 10, 10))
+    x0_pap = Image.new("RGB", (8, 8), (20, 20, 20))
+    final = Image.new("RGB", (8, 8), (30, 30, 30))
+    state = {"x0": x0, "x0_pap": x0_pap, "final": final}
+
+    assert app.select_comparison_pair(state, app.COMPARE_RAW_VS_FINAL) == (x0, final)
+    assert app.select_comparison_pair(state, app.COMPARE_PAP_VS_FINAL) == (x0_pap, final)
+    assert app.select_comparison_pair(state, app.COMPARE_RAW_VS_PAP) == (x0, x0_pap)
+    assert app.select_comparison_pair(None, app.COMPARE_RAW_VS_FINAL) == (None, None)
+
+
+def test_parse_app_args_and_zero_gpu_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    args = app.parse_app_args(["--share", "--lowvram", "--port", "7861", "--use-t5", "--no-browser"])
+    assert args.share is True
+    assert args.low_vram is True
+    assert args.port == 7861
+    assert args.use_t5 is True
+    assert args.no_browser is True
+
+    monkeypatch.delenv("SPACE_ID", raising=False)
+
+    @app.zero_gpu(duration=60)
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    assert add(2, 3) == 5
+
+
+def test_detect_hf_token_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+
+    fake_hub = types.SimpleNamespace(get_token=lambda: "  cached_tok  ")
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_hub)
+    assert app.detect_hf_token() == "cached_tok"
+
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "  hub_env_tok  ")
+    assert app.detect_hf_token() == "hub_env_tok"
+
+    monkeypatch.setenv("HF_TOKEN", "  hf_env_tok  ")
+    assert app.detect_hf_token() == "hf_env_tok"
+
+    assert app.detect_hf_token("  explicit_tok  ") == "explicit_tok"
+
+    fake_hub_none = types.SimpleNamespace(get_token=lambda: None)
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub", fake_hub_none)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.delenv("HUGGING_FACE_HUB_TOKEN", raising=False)
+    assert app.detect_hf_token() is None
+
+
+def test_save_hf_token_behavior_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    ok, msg = app.save_hf_token("   ")
+    assert ok is False
+    assert "token" in msg.lower()
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake_login(token: str, add_to_git_credential: bool = False) -> None:
+        calls.append((token, add_to_git_credential))
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "huggingface_hub",
+        types.SimpleNamespace(login=fake_login),
+    )
+    ok, msg = app.save_hf_token("  hf_dummy_test_value  ")
+    assert ok is True
+    assert "hf_dummy_test_value" not in msg
+    assert calls == [("hf_dummy_test_value", False)]
+    assert __import__("os").environ.get("HF_TOKEN") == "hf_dummy_test_value"
+
+    def failing_login(token: str, add_to_git_credential: bool = False) -> None:
+        raise ValueError(f"bad token {token}")
+
+    monkeypatch.setitem(
+        __import__("sys").modules,
+        "huggingface_hub",
+        types.SimpleNamespace(login=failing_login),
+    )
+    secret = "hf_must_never_leak"
+    ok, msg = app.save_hf_token(secret)
+    assert ok is False
+    assert secret not in msg
+
+
+def test_should_open_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    orig_exists = Path.exists
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
+    monkeypatch.setattr(
+        app.Path,
+        "exists",
+        lambda self: False if self.as_posix() == "/.dockerenv" else orig_exists(self),
+    )
+
+    assert app.should_open_browser(share=False, no_browser=False, host="127.0.0.1") is True
+    assert app.should_open_browser(share=False, no_browser=True, host="127.0.0.1") is False
+    assert app.should_open_browser(share=True, no_browser=False, host="127.0.0.1") is False
+    assert app.should_open_browser(share=False, no_browser=False, host="0.0.0.0") is False
+
+    monkeypatch.setenv("SPACE_ID", "user/space")
+    assert app.should_open_browser(share=False, no_browser=False, host="127.0.0.1") is False
+    monkeypatch.delenv("SPACE_ID", raising=False)
+
+    monkeypatch.setenv("COLAB_RELEASE_TAG", "release-colab")
+    assert app.should_open_browser(share=False, no_browser=False, host="127.0.0.1") is False
+
+
+def test_gradio_blocks_three_tabs_if_installed() -> None:
+    pytest.importorskip("gradio")
+    demo = app.build_app()
+    config = demo.get_config_file()
+    tab_labels = [
+        comp["props"]["label"]
+        for comp in config.get("components", [])
+        if comp.get("type") == "tabitem"
+    ]
+    assert tab_labels == ["Text-to-Pixel-Art", "Batch Prompts", "Comparateur"]

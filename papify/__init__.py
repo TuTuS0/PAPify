@@ -1,0 +1,60 @@
+"""PAPify — Training-free diffusion for grid- and palette-accurate pixel art."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from papify.core.backbone import DiffusionBackbone
+from papify.core.config import (
+    DEFAULT_MODEL_ID,
+    GRID_PRESETS,
+    GridPreset,
+    PAPConfig,
+    PAPifyOutput,
+    SkipLayerConfig,
+)
+from papify.palettes.presets import get_palette, list_palettes, resolve_palette
+
+__version__ = "0.1.0"
+
+if TYPE_CHECKING:
+    from papify.backbones.sd35 import SD35Backbone
+    from papify.core.pap_operator import extract_kmeans_palettes, pap_project_pil, pap_project_tensor
+    from papify.core.pipeline import PAPifyPipeline
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "PAPifyPipeline": ("papify.core.pipeline", "PAPifyPipeline"),
+    "SD35Backbone": ("papify.backbones.sd35", "SD35Backbone"),
+    "extract_kmeans_palettes": ("papify.core.pap_operator", "extract_kmeans_palettes"),
+    "pap_project_pil": ("papify.core.pap_operator", "pap_project_pil"),
+    "pap_project_tensor": ("papify.core.pap_operator", "pap_project_tensor"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = __import__(module_name, fromlist=[attr_name])
+    return getattr(module, attr_name)
+
+
+__all__ = [
+    "__version__",
+    "DEFAULT_MODEL_ID",
+    "DiffusionBackbone",
+    "GRID_PRESETS",
+    "GridPreset",
+    "PAPConfig",
+    "PAPifyOutput",
+    "PAPifyPipeline",
+    "SD35Backbone",
+    "SkipLayerConfig",
+    "extract_kmeans_palettes",
+    "get_palette",
+    "list_palettes",
+    "pap_project_pil",
+    "pap_project_tensor",
+    "resolve_palette",
+]

@@ -1,0 +1,45 @@
+services:
+  papify-ui:
+    build: .
+    container_name: papify-ui
+    ports:
+      - "7860:7860"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/root/.cache/huggingface
+      - PAPIFY_HOST=0.0.0.0
+      - PAPIFY_PORT=7860
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    command: ["python", "app.py", "--host", "0.0.0.0", "--port", "7860"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  papify-api:
+    build: .
+    container_name: papify-api
+    ports:
+      - "8000:8000"
+    environment:
+      - HF_TOKEN=${HF_TOKEN:-}
+      - HF_HOME=/root/.cache/huggingface
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  hf_cache:
