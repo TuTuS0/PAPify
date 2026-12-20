@@ -13,7 +13,7 @@ authors = [
     { name = "Arthus de Senneville" },
     { name = "Adhemar de Senneville" },
 ]
-keywords = ["pixel-art", "diffusion", "stable-diffusion-3.5", "training-free", "gamedev"]
+keywords = ["pixel-art", "diffusion", "flux", "stable-diffusion-3.5", "training-free", "gamedev"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -28,8 +28,8 @@ classifiers = [
 ]
 dependencies = [
     "torch>=2.1.0",
-    "diffusers>=0.31.0",
-    "transformers>=4.44.0",
+    "diffusers>=0.38.0",
+    "transformers>=4.51.0",
     "accelerate>=0.33.0",
     "safetensors>=0.4.3",
     "huggingface-hub>=0.24.0",

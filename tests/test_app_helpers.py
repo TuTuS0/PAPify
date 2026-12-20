@@ -282,13 +282,44 @@ def test_render_model_status_html() -> None:
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in err
 
 
+def test_model_selector_helpers() -> None:
+    from papify.core.config import FLUX2_KLEIN_MODEL_ID, SD35_MODEL_ID
+
+    assert app.resolve_ui_model_id(app.MODEL_LABEL_FLUX2_KLEIN) == FLUX2_KLEIN_MODEL_ID
+    assert app.resolve_ui_model_id(app.MODEL_LABEL_SD35) == SD35_MODEL_ID
+    assert app.resolve_ui_model_id("sd35") == SD35_MODEL_ID
+    assert app.model_label_for_id(FLUX2_KLEIN_MODEL_ID) == app.MODEL_LABEL_FLUX2_KLEIN
+    assert app.model_label_for_id(SD35_MODEL_ID) == app.MODEL_LABEL_SD35
+
+    assert app.model_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN) == (6, 1.0, 1, False)
+    assert app.model_defaults_for_choice(app.MODEL_LABEL_SD35) == (50, 5.0, 5, True)
+
+    assert app.should_show_hf_banner(FLUX2_KLEIN_MODEL_ID, None) is False
+    assert app.should_show_hf_banner(FLUX2_KLEIN_MODEL_ID, "hf_tok") is False
+    assert app.should_show_hf_banner(SD35_MODEL_ID, None) is True
+    assert app.should_show_hf_banner(SD35_MODEL_ID, "hf_tok") is False
+
+
 def test_gradio_blocks_three_tabs_if_installed() -> None:
     pytest.importorskip("gradio")
     demo = app.build_app()
     config = demo.get_config_file()
+    components = config.get("components", [])
     tab_labels = [
         comp["props"]["label"]
-        for comp in config.get("components", [])
+        for comp in components
         if comp.get("type") == "tabitem"
     ]
     assert tab_labels == ["Text-to-Pixel-Art", "Batch Prompts", "Comparateur"]
+
+    model_radios = [
+        comp
+        for comp in components
+        if comp.get("type") == "radio" and comp.get("props", {}).get("label") == "Diffusion Model"
+    ]
+    assert len(model_radios) == 1
+    choices = model_radios[0]["props"]["choices"]
+    choice_labels = [c[0] if isinstance(c, (list, tuple)) else c for c in choices]
+    assert app.MODEL_LABEL_FLUX2_KLEIN in choice_labels
+    assert app.MODEL_LABEL_SD35 in choice_labels
+    assert model_radios[0]["props"]["value"] == app.MODEL_LABEL_FLUX2_KLEIN

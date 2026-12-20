@@ -18,7 +18,13 @@ from typing import Any
 import torch
 
 from papify.core.backbone import DiffusionBackbone
-from papify.core.config import DEFAULT_MODEL_ID, PAPConfig, PAPifyOutput
+from papify.core.config import (
+    DEFAULT_MODEL_ID,
+    PAPConfig,
+    PAPifyOutput,
+    infer_backbone_type,
+    resolve_model_id,
+)
 from papify.core.pap_operator import apply_pap_batch, extract_kmeans_palettes, is_palette_batch
 from papify.core.sampler import (
     ModelSamplingDiscreteFlow,
@@ -55,16 +61,29 @@ class PAPifyPipeline:
         use_t5: bool = False,
         hf_token: str | None = None,
     ) -> PAPifyPipeline:
-        """Load the default SD 3.5 Medium backbone with FP16 and CPU offloading."""
-        from papify.backbones.sd35 import SD35Backbone
+        """Load the appropriate backbone (FLUX.2 Klein 4B or SD 3.5 Medium) from model_id."""
+        resolved_id = resolve_model_id(model_id)
+        backbone_type = infer_backbone_type(resolved_id)
 
-        backbone = SD35Backbone.from_pretrained(
-            model_id=model_id,
-            device=device,
-            low_vram=low_vram,
-            use_t5=use_t5,
-            hf_token=hf_token,
-        )
+        if backbone_type == "flux2_klein":
+            from papify.backbones.flux2_klein import Flux2KleinBackbone
+
+            backbone: DiffusionBackbone = Flux2KleinBackbone.from_pretrained(
+                model_id=resolved_id,
+                device=device,
+                low_vram=low_vram,
+                hf_token=hf_token,
+            )
+        else:
+            from papify.backbones.sd35 import SD35Backbone
+
+            backbone = SD35Backbone.from_pretrained(
+                model_id=resolved_id,
+                device=device,
+                low_vram=low_vram,
+                use_t5=use_t5,
+                hf_token=hf_token,
+            )
         return cls(backbone=backbone)
 
     @property
@@ -73,8 +92,21 @@ class PAPifyPipeline:
 
     def _autocast_ctx(self, device: torch.device) -> Any:
         if device.type == "cuda":
-            return torch.autocast("cuda", dtype=torch.float16)
+            dtype = getattr(self.backbone, "autocast_dtype", torch.float16)
+            if dtype in (torch.float16, torch.bfloat16):
+                return torch.autocast("cuda", dtype=dtype)
         return nullcontext()
+
+    def _build_backbone_sigmas(
+        self,
+        sampling: ModelSamplingDiscreteFlow,
+        steps: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        builder = getattr(self.backbone, "build_sigmas", None)
+        if callable(builder):
+            return builder(sampling, steps, device=device)  # (steps + 1,)
+        return build_sigmas(sampling, steps, device=device)  # (steps + 1,)
 
     def _generate_noise_batch(
         self,
@@ -116,7 +148,7 @@ class PAPifyPipeline:
             cond = self.backbone.encode_prompts(prompts, negative_prompt=config.negative_prompt)
 
         sampling = ModelSamplingDiscreteFlow(shift=config.flow_shift_1).to(device)
-        sigmas_stage1 = build_sigmas(sampling, config.steps, device=device)  # (steps + 1,)
+        sigmas_stage1 = self._build_backbone_sigmas(sampling, config.steps, device=device)  # (steps + 1,)
 
         lat_shape = self.backbone.latent_shape(batch_len, int(config.width), int(config.height))  # type: ignore[arg-type]
         noise_stage1 = self._generate_noise_batch(seeds, lat_shape, torch.float32, device)  # (B, C, H_lat, W_lat)
@@ -198,7 +230,7 @@ class PAPifyPipeline:
 
             # 2. Stage 2 shifted sigma schedule (Noise Scale Adaptation, Eq. 10).
             sampling_stage2 = ModelSamplingDiscreteFlow(shift=flow_shift_2).to(device)
-            sigmas_stage2 = build_sigmas(sampling_stage2, config.steps, device=device)  # (steps + 1,)
+            sigmas_stage2 = self._build_backbone_sigmas(sampling_stage2, config.steps, device=device)  # (steps + 1,)
             passage_sigmas = build_stage2_sigmas(
                 sigmas_stage2,
                 t_start_ref=config.t_start,

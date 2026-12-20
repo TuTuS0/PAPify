@@ -17,7 +17,7 @@ from typing import Any, Literal
 from PIL import Image
 
 from papify import __version__
-from papify.core.config import DEFAULT_MODEL_ID, PAPConfig
+from papify.core.config import DEFAULT_MODEL_ID, PAPConfig, resolve_model_id
 from papify.palettes.presets import RGBColor, get_palette_display_name, list_palettes
 from papify.utils.cache import PipelineCache
 from papify.utils.io import upscale_nearest
@@ -64,10 +64,11 @@ def build_api_config(payload: dict[str, Any]) -> PAPConfig:
     )
 
 
-def _get_env_pipeline(cache: PipelineCache) -> Any:
+def _get_env_pipeline(cache: PipelineCache, model_id: str | None = None) -> Any:
     low_vram_env = os.environ.get("PAPIFY_LOW_VRAM")
+    resolved_id = resolve_model_id(model_id or os.environ.get("PAPIFY_MODEL_ID", DEFAULT_MODEL_ID))
     return cache.get(
-        model_id=os.environ.get("PAPIFY_MODEL_ID", DEFAULT_MODEL_ID),
+        model_id=resolved_id,
         device=os.environ.get("PAPIFY_DEVICE") or None,
         low_vram=_env_bool("PAPIFY_LOW_VRAM") if low_vram_env is not None else None,
         use_t5=_env_bool("PAPIFY_USE_T5", default=False),
@@ -80,10 +81,7 @@ def _is_auth_error(exc: BaseException) -> bool:
     return any(k in msg for k in ("access denied", "gated", "hf_token", "401", "403"))
 
 
-def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
-    """Create the FastAPI application (accepts a custom provider for tests)."""
-    from fastapi import FastAPI, HTTPException
-    from fastapi.responses import Response
+try:
     from pydantic import BaseModel, Field
 
     class HealthResponse(BaseModel):
@@ -103,6 +101,10 @@ def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
     class GenerateRequest(BaseModel):
         prompt: str = Field(..., min_length=1, description="Text prompt describing the pixel art.")
         negative_prompt: str = Field(default="", description="Optional negative prompt.")
+        model_id: str | None = Field(
+            default=None,
+            description="Optional Hugging Face model ID or alias (flux2-klein-4b, sd35).",
+        )
         grid_size: int = Field(default=64, gt=0, description="Target square grid side (32, 48, 64, 128).")
         pixel_size: int | None = Field(default=None, gt=0, description="Block width p.")
         palette: int | str | list[list[int]] | None = Field(
@@ -138,9 +140,16 @@ def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
         palette: list[RGBColor] | None
         x0_png_base64: str | None = None
         x0_pap_png_base64: str | None = None
+except ImportError:
+    pass
+
+
+def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
+    """Create the FastAPI application (accepts a custom provider for tests)."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import Response
 
     cache = PipelineCache()
-    get_pipeline = pipeline_provider if pipeline_provider is not None else lambda: _get_env_pipeline(cache)
 
     api = FastAPI(
         title="PAPify API",
@@ -153,7 +162,7 @@ def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
         return HealthResponse(
             status="ok",
             version=__version__,
-            model_id=os.environ.get("PAPIFY_MODEL_ID", DEFAULT_MODEL_ID),
+            model_id=resolve_model_id(os.environ.get("PAPIFY_MODEL_ID", DEFAULT_MODEL_ID)),
             scope="text-to-pixel-art",
         )
 
@@ -177,7 +186,10 @@ def create_app(pipeline_provider: Callable[[], Any] | None = None) -> Any:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         try:
-            pipeline = get_pipeline()
+            if pipeline_provider is not None:
+                pipeline = pipeline_provider()
+            else:
+                pipeline = _get_env_pipeline(cache, model_id=req.model_id)
             result = pipeline.generate_one(req.prompt.strip(), config=config)
         except Exception as exc:
             status = 503 if _is_auth_error(exc) else 500

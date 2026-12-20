@@ -37,8 +37,10 @@ Most AI pixel-art tools either blur pixels off-grid (standard T2I models), degra
 
 - **Exact grid & palette control:** Native `32×32`, `48×48`, `64×64`, and `128×128` grids with **Auto K-means**, **15 built-in palettes** (`GameBoy 4`, `PICO-8`, `Sweetie-16`, `DawnBringer 16`, `Endesga 32/64`, `AAP-64`, `Resurrect 64`, `LEGO`, `Minecraft`, etc.), custom **Hex / `.pal` / `.gpl`**, or unconstrained RGB.
 - **Proven quality:** **93.3%** pairwise aesthetic win rate vs SD 3.5 Medium + direct PAP in generation (**87.0%** vs direct PAP in pixelization).
-- **Consumer-GPU ready:** **~32.5 s** (`64×64`, **6.01 GiB** reserved) on a free **Tesla T4** with FP16 + CPU offloading + T5-XXL disabled by default.
-- **Model-agnostic core:** Clean `papify/core/` algorithm decoupled from the `SD35Backbone` adapter — plug in another diffusion model in 1 small file.
+- **Dual backbone support (selectable at top of UI):**
+  - **FLUX.2 Klein 4B (`black-forest-labs/FLUX.2-klein-4B`, default):** Apache 2.0, ungated (**no Hugging Face token required**), ultra-fast step-distilled generation (`6` steps, `CFG 1.0`, `k_skip=1`) with T4 FP16 & split GPU/CPU group offloading.
+  - **SD 3.5 Medium (`stabilityai/stable-diffusion-3.5-medium`):** Paper default (`50` steps, `CFG 5.0`, `k_skip=5`, SLG) with FP16 + CPU offloading + T5-XXL disabled by default (**~32.5 s** `64×64`, **6.01 GiB** reserved on a free **Tesla T4**).
+- **Model-agnostic core:** Clean `papify/core/` algorithm decoupled from `Flux2KleinBackbone` and `SD35Backbone` adapters — plug in another diffusion model in 1 small file.
 - **Graphical Web UI everywhere:** Gradio 5+ interface launches by default locally, on Google Colab (1 click), and on Hugging Face Spaces (zero setup) — with optional CLI, FastAPI/Docker, and ComfyUI nodes for developers.
 
 > **V1 Scope:** This release focuses on **Text-to-Pixel-Art**. **Image-to-Pixel-Art (pixelization)** is coming soon in **V2**.
@@ -64,7 +66,7 @@ Click the **Open In Colab** badge above (`notebooks/PAPify_Colab.ipynb`), press 
   ```
   Running `papify` (or `papify ui` / `python app.py`) automatically opens the Web UI at `http://127.0.0.1:7860` (pass `--no-browser` to disable auto-open).
 
-> **First-Time Hugging Face Login (no terminal needed):** `stabilityai/stable-diffusion-3.5-medium` requires accepting Stability AI's free license once. On your first local or Colab launch, the Web UI displays a built-in **2-step setup banner** at the top of the page — paste your free Read token there once, click **Connect & Save**, and it is stored locally for all future runs. (On Hugging Face Spaces, no token is needed.)
+> **No Token Needed for Default Model:** `black-forest-labs/FLUX.2-klein-4B` is Apache 2.0 and ungated — you can generate immediately with **no Hugging Face token**. If you switch to **SD 3.5 Medium** using the model selector at the top of the Web UI, a built-in **2-step setup banner** appears to save your free Hugging Face Read token once locally.
 
 ---
 

@@ -10,7 +10,126 @@ from PIL import Image
 
 from papify.palettes.presets import RGBColor, resolve_palette
 
-DEFAULT_MODEL_ID = "stabilityai/stable-diffusion-3.5-medium"
+SD35_MODEL_ID = "stabilityai/stable-diffusion-3.5-medium"
+FLUX2_KLEIN_MODEL_ID = "black-forest-labs/FLUX.2-klein-4B"
+FLUX2_KLEIN_BASE_MODEL_ID = "black-forest-labs/FLUX.2-klein-base-4B"
+DEFAULT_MODEL_ID = FLUX2_KLEIN_MODEL_ID
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """Metadata and recommended inference defaults for a supported diffusion backbone."""
+
+    key: str
+    model_id: str
+    display_name: str
+    backbone: str
+    requires_hf_token: bool
+    default_steps: int
+    default_cfg_scale: float
+    default_k_skip: int
+    default_t_start: float = 0.6
+    default_flow_shift_1: float = 3.0
+    supports_t5: bool = False
+    download_size_hint: str = "~16 GB"
+
+
+MODEL_SPECS: dict[str, ModelSpec] = {
+    FLUX2_KLEIN_MODEL_ID: ModelSpec(
+        key="flux2-klein-4b",
+        model_id=FLUX2_KLEIN_MODEL_ID,
+        display_name="FLUX.2 Klein 4B",
+        backbone="flux2_klein",
+        requires_hf_token=False,
+        default_steps=6,
+        default_cfg_scale=1.0,
+        default_k_skip=1,
+        supports_t5=False,
+        download_size_hint="~16 GB",
+    ),
+    SD35_MODEL_ID: ModelSpec(
+        key="sd35-medium",
+        model_id=SD35_MODEL_ID,
+        display_name="SD 3.5 Medium",
+        backbone="sd35",
+        requires_hf_token=True,
+        default_steps=50,
+        default_cfg_scale=5.0,
+        default_k_skip=5,
+        supports_t5=True,
+        download_size_hint="~6.8 GB",
+    ),
+    FLUX2_KLEIN_BASE_MODEL_ID: ModelSpec(
+        key="flux2-klein-base-4b",
+        model_id=FLUX2_KLEIN_BASE_MODEL_ID,
+        display_name="FLUX.2 Klein Base 4B",
+        backbone="flux2_klein",
+        requires_hf_token=False,
+        default_steps=28,
+        default_cfg_scale=4.0,
+        default_k_skip=4,
+        supports_t5=False,
+        download_size_hint="~16 GB",
+    ),
+}
+
+_MODEL_ALIASES: dict[str, str] = {
+    "flux": FLUX2_KLEIN_MODEL_ID,
+    "flux4b": FLUX2_KLEIN_MODEL_ID,
+    "flux-4b": FLUX2_KLEIN_MODEL_ID,
+    "flux-klein": FLUX2_KLEIN_MODEL_ID,
+    "flux2-klein": FLUX2_KLEIN_MODEL_ID,
+    "flux2-klein-4b": FLUX2_KLEIN_MODEL_ID,
+    "flux-base": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux2-klein-base": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux2-klein-base-4b": FLUX2_KLEIN_BASE_MODEL_ID,
+    "sd35": SD35_MODEL_ID,
+    "sd3.5": SD35_MODEL_ID,
+    "sd35-medium": SD35_MODEL_ID,
+}
+
+
+def resolve_model_id(model_id_or_alias: str) -> str:
+    """Resolve short model aliases to canonical Hugging Face repository IDs."""
+    cleaned = model_id_or_alias.strip()
+    if not cleaned:
+        return DEFAULT_MODEL_ID
+    return _MODEL_ALIASES.get(cleaned.lower(), cleaned)
+
+
+def infer_backbone_type(model_id: str) -> str:
+    """Infer backbone adapter key ('flux2_klein' or 'sd35') from a model ID or alias."""
+    resolved = resolve_model_id(model_id)
+    spec = MODEL_SPECS.get(resolved)
+    if spec is not None:
+        return spec.backbone
+    lowered = resolved.lower()
+    if any(marker in lowered for marker in ("klein", "flux.2", "flux2")):
+        return "flux2_klein"
+    return "sd35"
+
+
+def get_model_spec(model_id: str) -> ModelSpec | None:
+    """Return the ModelSpec for a known model ID or alias, or None if custom."""
+    return MODEL_SPECS.get(resolve_model_id(model_id))
+
+
+def get_model_display_name(model_id: str) -> str:
+    """Return a friendly display name for a model ID or alias."""
+    resolved = resolve_model_id(model_id)
+    spec = MODEL_SPECS.get(resolved)
+    if spec is not None:
+        return spec.display_name
+    return resolved.rsplit("/", 1)[-1] or resolved
+
+
+def model_requires_hf_token(model_id: str) -> bool:
+    """Return True if the model requires a Hugging Face token for gated access."""
+    resolved = resolve_model_id(model_id)
+    spec = MODEL_SPECS.get(resolved)
+    if spec is not None:
+        return spec.requires_hf_token
+    return infer_backbone_type(resolved) == "sd35"
 
 
 @dataclass(frozen=True)

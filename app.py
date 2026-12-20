@@ -24,7 +24,17 @@ from typing import Any
 
 from PIL import Image
 
-from papify.core.config import DEFAULT_MODEL_ID, GRID_PRESETS, PAPConfig
+from papify.core.config import (
+    DEFAULT_MODEL_ID,
+    FLUX2_KLEIN_MODEL_ID,
+    GRID_PRESETS,
+    SD35_MODEL_ID,
+    PAPConfig,
+    get_model_display_name,
+    get_model_spec,
+    model_requires_hf_token,
+    resolve_model_id,
+)
 from papify.palettes.presets import (
     RGBColor,
     get_palette,
@@ -36,6 +46,17 @@ from papify.palettes.presets import (
 )
 from papify.utils.cache import PipelineCache, release_all_caches
 from papify.utils.io import export_batch_zip, export_pixel_art, save_gif, slugify, upscale_nearest
+
+MODEL_LABEL_FLUX2_KLEIN = "FLUX.2 Klein 4B (Fast • No HF Token)"
+MODEL_LABEL_SD35 = "SD 3.5 Medium (Paper Default • HF Token)"
+MODEL_LABEL_TO_ID: dict[str, str] = {
+    MODEL_LABEL_FLUX2_KLEIN: FLUX2_KLEIN_MODEL_ID,
+    MODEL_LABEL_SD35: SD35_MODEL_ID,
+}
+MODEL_ID_TO_LABEL: dict[str, str] = {
+    model_id: label for label, model_id in MODEL_LABEL_TO_ID.items()
+}
+MODEL_CHOICES: list[str] = list(MODEL_LABEL_TO_ID.keys())
 
 GRID_CHOICES: list[str] = ["32×32", "48×48", "64×64", "128×128"]
 UPSCALE_CHOICES: list[str] = ["×4", "×8", "×16"]
@@ -107,6 +128,13 @@ CUSTOM_CSS = """
     border: 1px solid rgba(245, 158, 11, 0.45);
     background: rgba(245, 158, 11, 0.08);
 }
+.model-selector-card {
+    padding: 0.55rem 0.95rem 0.65rem 0.95rem;
+    margin-bottom: 0.75rem;
+    border-radius: 12px;
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    background: rgba(25, 30, 56, 0.55);
+}
 .model-status-card {
     padding: 0.75rem 1.05rem;
     margin-bottom: 0.75rem;
@@ -161,18 +189,49 @@ CUSTOM_CSS = """
 """
 
 
+def resolve_ui_model_id(choice: str, fallback_model_id: str = DEFAULT_MODEL_ID) -> str:
+    """Resolve a UI model radio label or alias into a canonical Hugging Face model ID."""
+    cleaned = (choice or "").strip()
+    if not cleaned:
+        return resolve_model_id(fallback_model_id)
+    if cleaned in MODEL_LABEL_TO_ID:
+        return MODEL_LABEL_TO_ID[cleaned]
+    return resolve_model_id(cleaned)
+
+
+def model_label_for_id(model_id: str) -> str:
+    """Return the UI radio label matching a model ID or alias."""
+    resolved = resolve_model_id(model_id)
+    return MODEL_ID_TO_LABEL.get(resolved, resolved)
+
+
+def model_defaults_for_choice(choice: str) -> tuple[int, float, int, bool]:
+    """Return (steps, cfg_scale, k_skip, supports_t5) defaults for a UI model choice."""
+    spec = get_model_spec(resolve_ui_model_id(choice))
+    if spec is None:
+        return 50, 5.0, 5, True
+    return spec.default_steps, spec.default_cfg_scale, spec.default_k_skip, spec.supports_t5
+
+
+def should_show_hf_banner(model_id: str, token: str | None) -> bool:
+    """Return True only when the selected model is gated and no HF token is available."""
+    return model_requires_hf_token(model_id) and (token is None)
+
+
 def render_model_status_html(
     status: str,
     message: str,
     elapsed_s: float | None = None,
+    model_name: str | None = None,
 ) -> str:
     """Render an HTML status card + animated progress bar for model loading state."""
     safe_msg = html.escape(message or "")
+    safe_name = html.escape(model_name or "Model")
     if status == "loading":
         elapsed_label = f" ({int(elapsed_s)}s)" if elapsed_s is not None else ""
         return (
             f'<div class="model-status-card loading">'
-            f'<div class="model-status-title">&#x23F3; Loading SD 3.5 Medium...{elapsed_label}</div>'
+            f'<div class="model-status-title">&#x23F3; Loading {safe_name}...{elapsed_label}</div>'
             f'<div class="model-status-sub">{safe_msg} — Generation buttons are disabled until loading finishes.</div>'
             f'<div class="model-progress-track"><div class="model-progress-bar"></div></div>'
             f'</div>'
@@ -186,14 +245,14 @@ def render_model_status_html(
         )
     if status == "ready":
         return (
-            '<div class="model-status-card ready">'
-            '&#x2705; <strong>Model ready</strong> &#x2014; SD 3.5 Medium is loaded and ready to generate.'
-            '</div>'
+            f'<div class="model-status-card ready">'
+            f'&#x2705; <strong>Model ready</strong> &#x2014; {safe_name} is loaded and ready to generate.'
+            f'</div>'
         )
     if status == "error":
         return (
             f'<div class="model-status-card error">'
-            f'<div class="model-status-title">&#x26A0;&#xFE0F; Could not preload model</div>'
+            f'<div class="model-status-title">&#x26A0;&#xFE0F; Could not preload {safe_name}</div>'
             f'<div class="model-status-sub">{safe_msg} Check your Hugging Face license/token and try generating again.</div>'
             f'</div>'
         )
@@ -453,8 +512,8 @@ def parse_app_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", type=str, default=os.environ.get("PAPIFY_HOST", "127.0.0.1"), help="Server bind host.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PAPIFY_PORT", "7860")), help="Server port.")
     parser.add_argument("--device", type=str, default=None, help="Override compute device (cuda, mps, cpu).")
-    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID.")
-    parser.add_argument("--hf-token", type=str, default=None, help="Hugging Face token for gated SD 3.5 Medium.")
+    parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias.")
+    parser.add_argument("--hf-token", type=str, default=None, help="Hugging Face token (only needed for gated models like SD 3.5 Medium).")
     return parser.parse_args(argv)
 
 
@@ -466,12 +525,14 @@ def _format_metadata(
     palette: list[RGBColor] | None,
     upscale_factor: int,
     elapsed_s: float,
+    model_name: str | None = None,
 ) -> str:
     pal_label = f"{len(palette)} colors" if palette else "Unconstrained RGB"
     canvas_w = grid_size[0] * pixel_size
     canvas_h = grid_size[1] * pixel_size
+    model_part = f"**Model:** `{model_name}` | " if model_name else ""
     return (
-        f"**Seed:** `{seed}` | **Native:** `{grid_size[0]}×{grid_size[1]} px` | "
+        f"{model_part}**Seed:** `{seed}` | **Native:** `{grid_size[0]}×{grid_size[1]} px` | "
         f"**Canvas:** `{canvas_w}×{canvas_h}` (`p={pixel_size}`) | "
         f"**HD Export:** `×{upscale_factor}` | **Palette:** `{pal_label}` | "
         f"**Time:** `{elapsed_s:.1f}s`\n\n"
@@ -490,6 +551,15 @@ def build_app(
     """Build and return the Gradio 5+ Blocks application (3 V1 tabs only)."""
     import gradio as gr
 
+    initial_model_id = resolve_model_id(model_id)
+    initial_model_label = model_label_for_id(initial_model_id)
+    model_choices = list(MODEL_CHOICES)
+    if initial_model_label not in model_choices:
+        model_choices.insert(0, initial_model_label)
+    initial_steps, initial_cfg, initial_k_skip, initial_supports_t5 = model_defaults_for_choice(
+        initial_model_label
+    )
+
     preload_enabled = bool(auto_preload) and not bool(os.environ.get("SPACE_ID"))
     if preload_enabled:
         release_all_caches()
@@ -499,21 +569,27 @@ def build_app(
     initial_token = detect_hf_token(hf_token)
 
     if preload_enabled:
-        if initial_token is not None:
+        if should_show_hf_banner(initial_model_id, initial_token):
+            cache.set_waiting_token(model_id=initial_model_id)
+        else:
             cache.start_preload(
-                model_id=model_id,
-                use_t5=default_use_t5,
+                model_id=initial_model_id,
+                use_t5=default_use_t5 if initial_supports_t5 else False,
                 low_vram=default_low_vram,
                 device=device,
                 hf_token=initial_token,
             )
-        else:
-            cache.set_waiting_token()
 
     def _status_outputs() -> tuple[Any, Any, Any, Any, Any]:
         snap = cache.get_status()
         status_str = str(snap["status"])
-        html_str = render_model_status_html(status_str, str(snap["message"]), snap["elapsed_s"])
+        model_name = str(snap.get("model_name") or "") or get_model_display_name(initial_model_id)
+        html_str = render_model_status_html(
+            status_str,
+            str(snap["message"]),
+            snap["elapsed_s"],
+            model_name=model_name,
+        )
         can_generate = (not preload_enabled) or (status_str in {"ready", "error", "idle"})
         keep_polling = preload_enabled and (status_str == "loading")
         return (
@@ -524,13 +600,52 @@ def build_app(
             gr.Timer(active=keep_polling),
         )
 
-    def _on_save_hf_token(token_val: str) -> tuple[Any, ...]:
+    def _on_model_change(
+        model_choice: str,
+        use_t5: bool,
+        low_vram: bool,
+    ) -> tuple[Any, ...]:
+        selected_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
+        steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(model_choice)
+        active_token = detect_hf_token(hf_token)
+        show_banner = should_show_hf_banner(selected_id, active_token)
+
+        if preload_enabled:
+            if show_banner:
+                cache.set_waiting_token(model_id=selected_id)
+            else:
+                cache.start_preload(
+                    model_id=selected_id,
+                    use_t5=bool(use_t5) if supports_t5 else False,
+                    low_vram=bool(low_vram),
+                    device=device,
+                    hf_token=active_token,
+                )
+
+        status_html_u, btn1_u, btn2_u, btn3_u, timer_u = _status_outputs()
+        return (
+            gr.update(visible=show_banner),
+            gr.update(visible=False),
+            steps_def,
+            cfg_def,
+            k_skip_def,
+            gr.update(visible=supports_t5, value=bool(use_t5) if supports_t5 else False),
+            status_html_u,
+            btn1_u,
+            btn2_u,
+            btn3_u,
+            timer_u,
+        )
+
+    def _on_save_hf_token(token_val: str, model_choice: str) -> tuple[Any, ...]:
+        selected_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
+        _, _, _, supports_t5 = model_defaults_for_choice(model_choice)
         ok, message = save_hf_token(token_val)
         if ok:
             if preload_enabled:
                 cache.start_preload(
-                    model_id=model_id,
-                    use_t5=default_use_t5,
+                    model_id=selected_id,
+                    use_t5=default_use_t5 if supports_t5 else False,
                     low_vram=default_low_vram,
                     device=device,
                     hf_token=detect_hf_token(hf_token),
@@ -589,6 +704,7 @@ def build_app(
 
     @zero_gpu(duration=180)
     def _run_single_generation(
+        model_choice: str,
         prompt: str,
         negative_prompt: str,
         grid_label: str,
@@ -614,6 +730,8 @@ def build_app(
     ) -> tuple[Any, ...]:
         if not prompt or not prompt.strip():
             raise gr.Error("Please enter a prompt.")
+        selected_model_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
+        _, _, _, supports_t5 = model_defaults_for_choice(model_choice)
         try:
             config = build_ui_config(
                 grid_label=grid_label,
@@ -643,8 +761,8 @@ def build_app(
         try:
             active_token = detect_hf_token(hf_token)
             pipeline = cache.get(
-                model_id=model_id,
-                use_t5=use_t5,
+                model_id=selected_model_id,
+                use_t5=bool(use_t5) if supports_t5 else False,
                 low_vram=low_vram,
                 device=device,
                 hf_token=active_token,
@@ -678,6 +796,7 @@ def build_app(
             palette=result.palette,
             upscale_factor=upscale_factor,
             elapsed_s=elapsed,
+            model_name=get_model_display_name(selected_model_id),
         )
 
         compare_state = {
@@ -702,6 +821,7 @@ def build_app(
 
     @zero_gpu(duration=300)
     def _run_batch(
+        model_choice: str,
         raw_prompts: str,
         negative_prompt: str,
         grid_label: str,
@@ -715,6 +835,8 @@ def build_app(
         low_vram: bool,
         progress: gr.Progress = gr.Progress(),
     ) -> tuple[list[tuple[Image.Image, str]], Any, str]:
+        selected_model_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
+        steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(model_choice)
         try:
             prompts = parse_batch_prompts(raw_prompts)
             upscale_factor = parse_upscale_choice(upscale_label)
@@ -726,6 +848,9 @@ def build_app(
                 negative_prompt=negative_prompt,
                 seed=seed,
                 seed_mode=seed_mode,
+                steps=steps_def,
+                cfg_scale=cfg_def,
+                k_skip=k_skip_def,
                 save_intermediates=False,
             )
         except Exception as exc:
@@ -738,8 +863,8 @@ def build_app(
         try:
             active_token = detect_hf_token(hf_token)
             pipeline = cache.get(
-                model_id=model_id,
-                use_t5=use_t5,
+                model_id=selected_model_id,
+                use_t5=bool(use_t5) if supports_t5 else False,
                 low_vram=low_vram,
                 device=device,
                 hf_token=active_token,
@@ -775,7 +900,11 @@ def build_app(
 
         zip_path = export_batch_zip(zip_entries, export_root / f"papify_batch_{int(time.time())}.zip")
         elapsed = time.perf_counter() - t0
-        status = f"Generated **{len(zip_entries)}** sprites in **{elapsed:.1f}s** (Native + ×{upscale_factor} HD in ZIP)."
+        model_name = get_model_display_name(selected_model_id)
+        status = (
+            f"Generated **{len(zip_entries)}** sprites with **{model_name}** "
+            f"in **{elapsed:.1f}s** (Native + ×{upscale_factor} HD in ZIP)."
+        )
         return gallery_items, gr.update(value=str(zip_path), visible=True), status
 
     def _update_slider(state: dict[str, Any] | None, mode: str) -> Any:
@@ -786,6 +915,7 @@ def build_app(
 
     @zero_gpu(duration=180)
     def _run_compare(
+        model_choice: str,
         prompt: str,
         grid_label: str,
         color_mode: str,
@@ -798,6 +928,8 @@ def build_app(
     ) -> tuple[Any, ...]:
         if not prompt or not prompt.strip():
             raise gr.Error("Please enter a prompt for comparison.")
+        selected_model_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
+        steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(model_choice)
         try:
             cfg = build_ui_config(
                 grid_label=grid_label,
@@ -805,12 +937,15 @@ def build_app(
                 num_colors=num_colors,
                 palette_choice=palette_choice,
                 seed=seed,
+                steps=steps_def,
+                cfg_scale=cfg_def,
+                k_skip=k_skip_def,
                 save_intermediates=True,
             )
             active_token = detect_hf_token(hf_token)
             pipeline = cache.get(
-                model_id=model_id,
-                use_t5=use_t5,
+                model_id=selected_model_id,
+                use_t5=bool(use_t5) if supports_t5 else False,
                 low_vram=low_vram,
                 device=device,
                 hf_token=active_token,
@@ -829,6 +964,7 @@ def build_app(
             palette=result.palette,
             upscale_factor=1,
             elapsed_s=elapsed,
+            model_name=get_model_display_name(selected_model_id),
         )
         state = {"x0": result.x0, "x0_pap": result.x0_pap, "final": result.image, "meta": meta}
         before, after = select_comparison_pair(state, compare_mode)
@@ -847,14 +983,25 @@ def build_app(
             """
             <div class="papify-header">
               <h1>PAPify <span class="papify-badge">V1 • Text-to-Pixel-Art</span></h1>
-              <p>Training-free diffusion for grid- and palette-accurate pixel art • Runs on 6GB VRAM &amp; Free Colab</p>
+              <p>Training-free diffusion for grid- and palette-accurate pixel art • FLUX.2 Klein 4B &amp; SD 3.5 Medium • Free Colab T4 Ready</p>
             </div>
             """
         )
 
-        with gr.Group(visible=initial_token is None, elem_classes=["hf-setup-banner"]) as hf_setup_group:
+        with gr.Group(elem_classes=["model-selector-card"]):
+            model_choice_in = gr.Radio(
+                choices=model_choices,
+                value=initial_model_label,
+                label="Diffusion Model",
+                info="FLUX.2 Klein 4B is fast and requires no Hugging Face token. Switch to SD 3.5 Medium to reproduce the paper default.",
+            )
+
+        with gr.Group(
+            visible=should_show_hf_banner(initial_model_id, initial_token),
+            elem_classes=["hf-setup-banner"],
+        ) as hf_setup_group:
             gr.Markdown(
-                "### First-Time Setup — Connect Hugging Face (one-time)\n"
+                "### First-Time Setup — Connect Hugging Face (one-time, SD 3.5 Medium only)\n"
                 "1. Accept the free license on "
                 "[stabilityai/stable-diffusion-3.5-medium](https://huggingface.co/stabilityai/stable-diffusion-3.5-medium).\n"
                 "2. Create a free **Read** token at "
@@ -876,6 +1023,7 @@ def build_app(
             str(initial_snap["status"]),
             str(initial_snap["message"]),
             initial_snap["elapsed_s"],
+            model_name=str(initial_snap.get("model_name") or "") or get_model_display_name(initial_model_id),
         )
         initial_can_generate = (not preload_enabled) or cache.is_ready()
 
@@ -949,17 +1097,39 @@ def build_app(
                         with gr.Accordion("Advanced Settings", open=False):
                             with gr.Row():
                                 pixel_size_in = gr.Number(value=8, precision=0, label="Pixel Block Size (p)")
-                                k_skip_in = gr.Slider(minimum=1, maximum=15, value=5, step=1, label="k_skip (PAP freq)")
+                                k_skip_in = gr.Slider(
+                                    minimum=1,
+                                    maximum=15,
+                                    value=initial_k_skip,
+                                    step=1,
+                                    label="k_skip (PAP freq)",
+                                )
                             with gr.Row():
-                                steps_in = gr.Slider(minimum=10, maximum=100, value=50, step=1, label="Steps")
-                                cfg_in = gr.Slider(minimum=1.0, maximum=12.0, value=5.0, step=0.5, label="CFG Scale")
+                                steps_in = gr.Slider(
+                                    minimum=4,
+                                    maximum=100,
+                                    value=initial_steps,
+                                    step=1,
+                                    label="Steps",
+                                )
+                                cfg_in = gr.Slider(
+                                    minimum=1.0,
+                                    maximum=12.0,
+                                    value=initial_cfg,
+                                    step=0.5,
+                                    label="CFG Scale",
+                                )
                             with gr.Row():
                                 t_start_in = gr.Slider(minimum=0.1, maximum=1.0, value=0.6, step=0.05, label="t_start")
                                 flow_shift_1_in = gr.Number(value=3.0, label="flow_shift_1")
                                 flow_shift_2_in = gr.Number(value=12.0, label="flow_shift_2")
                             with gr.Row():
                                 gif_in = gr.Checkbox(value=False, label="Record Stage 2 GIF")
-                                use_t5_in = gr.Checkbox(value=default_use_t5, label="Enable T5-XXL (more VRAM)")
+                                use_t5_in = gr.Checkbox(
+                                    value=default_use_t5 if initial_supports_t5 else False,
+                                    label="Enable T5-XXL (more VRAM)",
+                                    visible=initial_supports_t5,
+                                )
                                 low_vram_in = gr.Checkbox(value=default_low_vram, label="Low VRAM Mode")
 
                         generate_btn = gr.Button(
@@ -1061,6 +1231,7 @@ def build_app(
                 batch_run_btn.click(
                     fn=_run_batch,
                     inputs=[
+                        model_choice_in,
                         batch_prompts_in,
                         batch_neg_in,
                         batch_grid_in,
@@ -1137,6 +1308,7 @@ def build_app(
                 cmp_run_btn.click(
                     fn=_run_compare,
                     inputs=[
+                        model_choice_in,
                         cmp_prompt_in,
                         cmp_grid_in,
                         cmp_color_mode_in,
@@ -1153,6 +1325,7 @@ def build_app(
         generate_btn.click(
             fn=_run_single_generation,
             inputs=[
+                model_choice_in,
                 prompt_in,
                 neg_prompt_in,
                 grid_in,
@@ -1190,9 +1363,27 @@ def build_app(
             ],
         )
 
+        model_choice_in.change(
+            fn=_on_model_change,
+            inputs=[model_choice_in, use_t5_in, low_vram_in],
+            outputs=[
+                hf_setup_group,
+                hf_connected_md,
+                steps_in,
+                cfg_in,
+                k_skip_in,
+                use_t5_in,
+                model_status_html,
+                generate_btn,
+                batch_run_btn,
+                cmp_run_btn,
+                model_status_timer,
+            ],
+        )
+
         hf_save_btn.click(
             fn=_on_save_hf_token,
-            inputs=[hf_token_in],
+            inputs=[hf_token_in, model_choice_in],
             outputs=[
                 hf_setup_group,
                 hf_token_in,

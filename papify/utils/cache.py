@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from papify.core.config import get_model_display_name, get_model_spec, resolve_model_id
+
 CacheKey = tuple[str, bool, bool | None, str | None]
 
 _REGISTRY_LOCK = threading.Lock()
@@ -34,6 +36,17 @@ def release_all_caches() -> None:
     _try_flush_vram()
 
 
+def _loading_message(model_id: str) -> str:
+    name = get_model_display_name(model_id)
+    spec = get_model_spec(model_id)
+    size_hint = f" (first run downloads {spec.download_size_hint})" if spec is not None else ""
+    return f"Downloading & loading {name} into memory{size_hint}..."
+
+
+def _ready_message(model_id: str) -> str:
+    return f"{get_model_display_name(model_id)} is loaded and ready to generate."
+
+
 class PipelineCache:
     """Cache one PAPifyPipeline instance keyed by model and memory configuration."""
 
@@ -47,6 +60,7 @@ class PipelineCache:
         self._error: str | None = None
         self._started_at: float | None = None
         self._loading_key: CacheKey | None = None
+        self._model_id: str | None = None
         with _REGISTRY_LOCK:
             _REGISTERED_CACHES.append(self)
 
@@ -61,20 +75,35 @@ class PipelineCache:
                 self._error = None
                 self._started_at = None
                 self._loading_key = None
+                self._model_id = None
         _try_flush_vram()
 
     def set_waiting_token(
         self,
-        message: str = "Connect your Hugging Face token above to start loading SD 3.5 Medium.",
+        message: str | None = None,
+        model_id: str | None = None,
     ) -> None:
         """Mark cache as waiting for a Hugging Face token unless already loading or ready."""
+        resolved = resolve_model_id(model_id) if model_id else None
+        target_name = get_model_display_name(resolved) if resolved else "SD 3.5 Medium"
+        resolved_msg = (
+            message
+            if message is not None
+            else f"Connect your Hugging Face token above to start loading {target_name}."
+        )
         with self._state_lock:
-            if self._status in {"loading", "ready"}:
+            if resolved is not None and self._status == "ready" and self._model_id == resolved:
+                return
+            if resolved is not None and self._status == "loading" and self._model_id == resolved:
+                return
+            if resolved is None and self._status in {"loading", "ready"}:
                 return
             self._status = "waiting_token"
-            self._message = message
+            self._message = resolved_msg
             self._error = None
             self._started_at = None
+            if resolved is not None:
+                self._model_id = resolved
 
     def get_status(self) -> dict[str, Any]:
         """Return a non-blocking snapshot of model loading status."""
@@ -82,11 +111,14 @@ class PipelineCache:
             elapsed_s: float | None = None
             if self._status == "loading" and self._started_at is not None:
                 elapsed_s = max(0.0, time.monotonic() - self._started_at)
+            model_id = self._model_id
             return {
                 "status": self._status,
                 "message": self._message,
                 "error": self._error,
                 "elapsed_s": elapsed_s,
+                "model_id": model_id,
+                "model_name": get_model_display_name(model_id) if model_id else "",
             }
 
     def is_ready(self) -> bool:
@@ -104,12 +136,14 @@ class PipelineCache:
         hf_token: str | None = None,
         loader: Callable[..., Any] | None = None,
     ) -> Any:
-        key: CacheKey = (model_id, bool(use_t5), None if low_vram is None else bool(low_vram), device)
+        resolved_id = resolve_model_id(model_id)
+        key: CacheKey = (resolved_id, bool(use_t5), None if low_vram is None else bool(low_vram), device)
         with self._lock:
             if self._pipeline is not None and self._key == key:
                 with self._state_lock:
                     self._status = "ready"
-                    self._message = "SD 3.5 Medium is loaded and ready to generate."
+                    self._model_id = resolved_id
+                    self._message = _ready_message(resolved_id)
                     self._error = None
                     self._started_at = None
                     self._loading_key = None
@@ -123,9 +157,10 @@ class PipelineCache:
             with self._state_lock:
                 self._status = "loading"
                 self._loading_key = key
+                self._model_id = resolved_id
                 if self._started_at is None:
                     self._started_at = time.monotonic()
-                self._message = "Downloading & loading SD 3.5 Medium into memory (first run downloads ~6.8 GB)..."
+                self._message = _loading_message(resolved_id)
                 self._error = None
 
             try:
@@ -137,7 +172,7 @@ class PipelineCache:
                     loader_fn = loader
 
                 pipeline = loader_fn(
-                    model_id=model_id,
+                    model_id=resolved_id,
                     device=device,
                     low_vram=low_vram,
                     use_t5=use_t5,
@@ -146,7 +181,8 @@ class PipelineCache:
             except Exception as exc:
                 with self._state_lock:
                     self._status = "error"
-                    self._message = f"Failed to load model: {exc}"
+                    self._model_id = resolved_id
+                    self._message = f"Failed to load {get_model_display_name(resolved_id)}: {exc}"
                     self._error = str(exc)
                     self._started_at = None
                     self._loading_key = None
@@ -156,7 +192,8 @@ class PipelineCache:
             self._key = key
             with self._state_lock:
                 self._status = "ready"
-                self._message = "SD 3.5 Medium is loaded and ready to generate."
+                self._model_id = resolved_id
+                self._message = _ready_message(resolved_id)
                 self._error = None
                 self._started_at = None
                 self._loading_key = None
@@ -173,7 +210,8 @@ class PipelineCache:
         loader: Callable[..., Any] | None = None,
     ) -> bool:
         """Start loading the pipeline in a background daemon thread if not already active."""
-        key: CacheKey = (model_id, bool(use_t5), None if low_vram is None else bool(low_vram), device)
+        resolved_id = resolve_model_id(model_id)
+        key: CacheKey = (resolved_id, bool(use_t5), None if low_vram is None else bool(low_vram), device)
         with self._state_lock:
             if self._status == "ready" and self._key == key and self._pipeline is not None:
                 return False
@@ -181,14 +219,15 @@ class PipelineCache:
                 return False
             self._status = "loading"
             self._loading_key = key
+            self._model_id = resolved_id
             self._started_at = time.monotonic()
             self._error = None
-            self._message = "Downloading & loading SD 3.5 Medium into memory (first run downloads ~6.8 GB)..."
+            self._message = _loading_message(resolved_id)
 
         def _worker() -> None:
             try:
                 self.get(
-                    model_id=model_id,
+                    model_id=resolved_id,
                     use_t5=use_t5,
                     low_vram=low_vram,
                     device=device,
