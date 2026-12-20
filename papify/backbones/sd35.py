@@ -283,10 +283,13 @@ class SD35Backbone:
         )
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:
-        """Encode RGB tensors (B, 3, H, W) in [0, 1] into scaled SD3 latents."""
+        """Encode RGB tensors (B, 3, H, W) in [0, 1] into scaled SD3 latents deterministically."""
         scale, shift = self._vae_scale_and_shift()
         vae_input = (2.0 * image - 1.0).to(device=self.execution_device, dtype=self._vae_dtype())  # (B, 3, H, W)
-        encoded = self.pipe.vae.encode(vae_input).latent_dist.sample()  # (B, 3, H, W) -> (B, 16, H/8, W/8)
+        with torch.no_grad():
+            latent_dist = self.pipe.vae.encode(vae_input).latent_dist
+            # Use the distribution mean (.mode()) instead of random .sample() for exact reproducibility.
+            encoded = latent_dist.mode() if hasattr(latent_dist, "mode") else latent_dist.sample()  # (B, 3, H, W) -> (B, 16, H/8, W/8)
         return (encoded.float() - shift) * scale  # (B, 16, H/8, W/8)
 
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
@@ -294,5 +297,6 @@ class SD35Backbone:
         scale, shift = self._vae_scale_and_shift()
         vae_latent = (latent / scale) + shift  # (B, 16, H/8, W/8)
         vae_latent = vae_latent.to(device=self.execution_device, dtype=self._vae_dtype())  # (B, 16, H/8, W/8)
-        decoded = self.pipe.vae.decode(vae_latent, return_dict=False)[0]  # (B, 16, H/8, W/8) -> (B, 3, H, W)
+        with torch.no_grad():
+            decoded = self.pipe.vae.decode(vae_latent, return_dict=False)[0]  # (B, 16, H/8, W/8) -> (B, 3, H, W)
         return torch.clamp((decoded.float() + 1.0) / 2.0, min=0.0, max=1.0)  # (B, 3, H, W)

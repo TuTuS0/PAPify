@@ -92,8 +92,11 @@ def test_mocked_pipeline_end_to_end() -> None:
         def __init__(self, tensor):
             self._tensor = tensor  # (B, 16, H/8, W/8)
 
-        def sample(self):
+        def mode(self):
             return self._tensor  # (B, 16, H/8, W/8)
+
+        def sample(self):
+            raise AssertionError("SD35Backbone.encode_image must prefer deterministic .mode() over .sample().")
 
     class _DummyVAE:
         def __init__(self) -> None:
@@ -165,7 +168,9 @@ def test_mocked_pipeline_end_to_end() -> None:
         record_gif=True,
     )
     out = papify_pipe.generate_one("a red panda wizard", config=cfg)
+    out_repeat = papify_pipe.generate_one("a red panda wizard", config=cfg)
 
+    assert out.native_image.tobytes() == out_repeat.native_image.tobytes()
     assert out.image.size == (64, 64)
     assert out.native_image.size == (8, 8)
     assert out.palette is not None and len(out.palette) == 6
