@@ -10,6 +10,7 @@ from papify.core.config import (
     FLUX2_KLEIN_BASE_MODEL_ID,
     FLUX2_KLEIN_MODEL_ID,
     GRID_PRESETS,
+    LUMINA2_MODEL_ID,
     MODEL_SPECS,
     SD35_MODEL_ID,
     GridPreset,
@@ -29,12 +30,14 @@ __version__ = "0.1.0"
 
 if TYPE_CHECKING:
     from papify.backbones.flux2_klein import Flux2KleinBackbone
+    from papify.backbones.lumina2 import Lumina2Backbone
     from papify.backbones.sd35 import SD35Backbone
     from papify.core.pap_operator import extract_kmeans_palettes, pap_project_pil, pap_project_tensor
     from papify.core.pipeline import PAPifyPipeline
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "Flux2KleinBackbone": ("papify.backbones.flux2_klein", "Flux2KleinBackbone"),
+    "Lumina2Backbone": ("papify.backbones.lumina2", "Lumina2Backbone"),
     "PAPifyPipeline": ("papify.core.pipeline", "PAPifyPipeline"),
     "SD35Backbone": ("papify.backbones.sd35", "SD35Backbone"),
     "extract_kmeans_palettes": ("papify.core.pap_operator", "extract_kmeans_palettes"),
@@ -61,6 +64,8 @@ __all__ = [
     "Flux2KleinBackbone",
     "GRID_PRESETS",
     "GridPreset",
+    "LUMINA2_MODEL_ID",
+    "Lumina2Backbone",
     "MODEL_SPECS",
     "ModelSpec",
     "PAPConfig",

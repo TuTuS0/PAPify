@@ -65,10 +65,19 @@ class PAPifyPipeline:
         resolved_id = resolve_model_id(model_id)
         backbone_type = infer_backbone_type(resolved_id)
 
-        if backbone_type == "flux2_klein":
+        if backbone_type == "lumina2":
+            from papify.backbones.lumina2 import Lumina2Backbone
+
+            backbone: DiffusionBackbone = Lumina2Backbone.from_pretrained(
+                model_id=resolved_id,
+                device=device,
+                low_vram=low_vram,
+                hf_token=hf_token,
+            )
+        elif backbone_type == "flux2_klein":
             from papify.backbones.flux2_klein import Flux2KleinBackbone
 
-            backbone: DiffusionBackbone = Flux2KleinBackbone.from_pretrained(
+            backbone = Flux2KleinBackbone.from_pretrained(
                 model_id=resolved_id,
                 device=device,
                 low_vram=low_vram,

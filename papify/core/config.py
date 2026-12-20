@@ -13,6 +13,7 @@ from papify.palettes.presets import RGBColor, resolve_palette
 SD35_MODEL_ID = "stabilityai/stable-diffusion-3.5-medium"
 FLUX2_KLEIN_MODEL_ID = "black-forest-labs/FLUX.2-klein-4B"
 FLUX2_KLEIN_BASE_MODEL_ID = "black-forest-labs/FLUX.2-klein-base-4B"
+LUMINA2_MODEL_ID = "Alpha-VLLM/Lumina-Image-2.0"
 DEFAULT_MODEL_ID = FLUX2_KLEIN_BASE_MODEL_ID
 
 
@@ -71,6 +72,20 @@ MODEL_SPECS: dict[str, ModelSpec] = {
         supports_t5=False,
         download_size_hint="~16 GB",
     ),
+    LUMINA2_MODEL_ID: ModelSpec(
+        key="lumina2",
+        model_id=LUMINA2_MODEL_ID,
+        display_name="Lumina-Image 2.0",
+        backbone="lumina2",
+        requires_hf_token=False,
+        default_steps=30,
+        default_cfg_scale=4.0,
+        default_k_skip=4,
+        default_t_start=0.6,
+        default_flow_shift_1=3.0,
+        supports_t5=False,
+        download_size_hint="~10.5 GB",
+    ),
 }
 
 _MODEL_ALIASES: dict[str, str] = {
@@ -83,6 +98,11 @@ _MODEL_ALIASES: dict[str, str] = {
     "flux-base": FLUX2_KLEIN_BASE_MODEL_ID,
     "flux2-klein-base": FLUX2_KLEIN_BASE_MODEL_ID,
     "flux2-klein-base-4b": FLUX2_KLEIN_BASE_MODEL_ID,
+    "lumina": LUMINA2_MODEL_ID,
+    "lumina2": LUMINA2_MODEL_ID,
+    "lumina-2": LUMINA2_MODEL_ID,
+    "lumina-2.0": LUMINA2_MODEL_ID,
+    "lumina-image-2.0": LUMINA2_MODEL_ID,
     "sd35": SD35_MODEL_ID,
     "sd3.5": SD35_MODEL_ID,
     "sd35-medium": SD35_MODEL_ID,
@@ -98,12 +118,14 @@ def resolve_model_id(model_id_or_alias: str) -> str:
 
 
 def infer_backbone_type(model_id: str) -> str:
-    """Infer backbone adapter key ('flux2_klein' or 'sd35') from a model ID or alias."""
+    """Infer backbone adapter key ('lumina2', 'flux2_klein', or 'sd35') from a model ID or alias."""
     resolved = resolve_model_id(model_id)
     spec = MODEL_SPECS.get(resolved)
     if spec is not None:
         return spec.backbone
     lowered = resolved.lower()
+    if "lumina" in lowered:
+        return "lumina2"
     if any(marker in lowered for marker in ("klein", "flux.2", "flux2")):
         return "flux2_klein"
     return "sd35"

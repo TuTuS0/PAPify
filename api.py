@@ -103,7 +103,7 @@ try:
         negative_prompt: str = Field(default="", description="Optional negative prompt.")
         model_id: str | None = Field(
             default=None,
-            description="Optional Hugging Face model ID or alias (flux2-klein-4b, sd35).",
+            description="Optional Hugging Face model ID or alias (flux2-klein-base-4b, lumina2, sd35).",
         )
         grid_size: int = Field(default=64, gt=0, description="Target square grid side (32, 48, 64, 128).")
         pixel_size: int | None = Field(default=None, gt=0, description="Block width p.")

@@ -359,7 +359,13 @@ def test_cli_parser_v1_scope() -> None:
     pal_args = parser.parse_args(["palettes"])
     assert pal_args.command == "palettes"
 
-    from papify.core.config import FLUX2_KLEIN_BASE_MODEL_ID, FLUX2_KLEIN_MODEL_ID, SD35_MODEL_ID, resolve_model_id
+    from papify.core.config import (
+        FLUX2_KLEIN_BASE_MODEL_ID,
+        FLUX2_KLEIN_MODEL_ID,
+        LUMINA2_MODEL_ID,
+        SD35_MODEL_ID,
+        resolve_model_id,
+    )
 
     default_flux_args = parser.parse_args(["gen", "a slime", "--model-id", "flux"])
     assert resolve_model_id(default_flux_args.model_id) == FLUX2_KLEIN_BASE_MODEL_ID
@@ -367,6 +373,9 @@ def test_cli_parser_v1_scope() -> None:
 
     distilled_args = parser.parse_args(["gen", "a slime", "--model-id", "flux2-klein-4b"])
     assert resolve_model_id(distilled_args.model_id) == FLUX2_KLEIN_MODEL_ID
+
+    lumina_args = parser.parse_args(["gen", "a slime", "--model-id", "lumina2"])
+    assert resolve_model_id(lumina_args.model_id) == LUMINA2_MODEL_ID
 
     sd_args = parser.parse_args(["gen", "a slime", "--model-id", "sd35"])
     assert resolve_model_id(sd_args.model_id) == SD35_MODEL_ID
