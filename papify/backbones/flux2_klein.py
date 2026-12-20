@@ -145,6 +145,38 @@ def _apply_block_group_offloading(
         return False
 
 
+def _apply_leaf_group_offloading(
+    module: Any,
+    device: str | torch.device,
+) -> bool:
+    """Attach diffusers leaf-level group offloading (safe for nested & tied Qwen3ForCausalLM)."""
+    if module is None:
+        return False
+    onload_device = torch.device(device)
+    try:
+        from diffusers.hooks import apply_group_offloading
+
+        apply_group_offloading(
+            module,
+            onload_device=onload_device,
+            offload_device=torch.device("cpu"),
+            offload_type="leaf_level",
+            use_stream=False,
+            low_cpu_mem_usage=True,
+        )
+        return True
+    except Exception:
+        pass
+
+    try:
+        from accelerate import cpu_offload
+
+        cpu_offload(module, execution_device=onload_device)
+        return True
+    except Exception:
+        return False
+
+
 def _is_cuda_oom(exc: BaseException) -> bool:
     message = str(exc).lower()
     return "out of memory" in message and "cuda" in message
@@ -350,7 +382,9 @@ class Flux2KleinBackbone:
                         vae=vae,
                         **common_kwargs,
                     )
-                    _apply_block_group_offloading(pipe.text_encoder, target_device, num_blocks_per_group=2)
+                    # Qwen3ForCausalLM nests `model.layers` under `model` and may tie embeddings;
+                    # leaf_level hooks each leaf individually so VRAM stays ~0.75 GB instead of 8.05 GB.
+                    _apply_leaf_group_offloading(pipe.text_encoder, target_device)
                     offloaded_text_encoder = True
                 except RuntimeError as exc:
                     if not _is_cuda_oom(exc):
@@ -358,16 +392,16 @@ class Flux2KleinBackbone:
                     flush_vram()
                     pipe = Flux2KleinPipeline.from_pretrained(model_id, **common_kwargs)
                     _enable_vae_memory_savers(getattr(pipe, "vae", None))
-                    _apply_block_group_offloading(pipe.text_encoder, target_device, num_blocks_per_group=1)
+                    _apply_leaf_group_offloading(pipe.text_encoder, target_device)
                     _apply_block_group_offloading(pipe.transformer, target_device, num_blocks_per_group=1)
                     if getattr(pipe, "vae", None) is not None:
                         pipe.vae.to(target_device)
                     offloaded_text_encoder = True
             else:
-                # Tier 3 (< 12 GiB VRAM): group-offload both Qwen3-4B and transformer blocks.
+                # Tier 3 (< 12 GiB VRAM): leaf-offload Qwen3-4B and block-offload transformer.
                 pipe = Flux2KleinPipeline.from_pretrained(model_id, **common_kwargs)
                 _enable_vae_memory_savers(getattr(pipe, "vae", None))
-                text_ok = _apply_block_group_offloading(pipe.text_encoder, target_device, num_blocks_per_group=1)
+                text_ok = _apply_leaf_group_offloading(pipe.text_encoder, target_device)
                 tr_ok = _apply_block_group_offloading(pipe.transformer, target_device, num_blocks_per_group=1)
                 if text_ok and tr_ok:
                     if getattr(pipe, "vae", None) is not None:

@@ -372,7 +372,7 @@ def test_flux2_t4_split_loading_and_pipeline_dispatch(monkeypatch: pytest.Monkey
         Flux2Transformer2DModel=_FakeTransformer,
     )
     fake_hooks = types.SimpleNamespace(
-        apply_group_offloading=lambda mod, onload_device, offload_device, offload_type, num_blocks_per_group, **kw: events.append(
+        apply_group_offloading=lambda mod, onload_device, offload_device, offload_type, num_blocks_per_group=None, **kw: events.append(
             f"group_offload({mod.name},{onload_device},{offload_device},{offload_type},{num_blocks_per_group})"
         )
     )
@@ -398,7 +398,7 @@ def test_flux2_t4_split_loading_and_pipeline_dispatch(monkeypatch: pytest.Monkey
     assert "vae.enable_slicing" in events
     assert "vae.enable_tiling" in events
     assert f"pipe.load({FLUX2_KLEIN_MODEL_ID},has_tr=True,has_vae=True)" in events
-    assert "group_offload(text_encoder,cuda,cpu,block_level,2)" in events
+    assert "group_offload(text_encoder,cuda,cpu,leaf_level,None)" in events
 
     # Test PAPifyPipeline.from_pretrained auto-dispatch routes both backbones cleanly.
     routed: list[str] = []
@@ -417,3 +417,44 @@ def test_flux2_t4_split_loading_and_pipeline_dispatch(monkeypatch: pytest.Monkey
     PAPifyPipeline.from_pretrained("flux2-klein-4b")
     PAPifyPipeline.from_pretrained("sd35")
     assert routed == [f"flux:{FLUX2_KLEIN_MODEL_ID}", f"sd35:{SD35_MODEL_ID}"]
+
+
+def test_qwen3_leaf_offloading_avoids_monolithic_group() -> None:
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("diffusers")
+    from papify.backbones.flux2_klein import _apply_leaf_group_offloading
+
+    cfg = transformers.Qwen3Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    model = transformers.Qwen3ForCausalLM(cfg)
+    assert _apply_leaf_group_offloading(model, "cpu") is True
+
+    seen_groups: set[int] = set()
+    max_group_params = 0
+    for _, sub in model.named_modules():
+        own_params = list(sub.named_parameters(recurse=False))
+        own_bufs = list(sub.named_buffers(recurse=False))
+        if own_params or own_bufs:
+            hook = sub._diffusers_hook.get_hook("group_offloading")
+            assert hook is not None
+            group = hook.group
+            if id(group) not in seen_groups:
+                seen_groups.add(id(group))
+                size = sum(p.numel() for m in group.modules for p in m.parameters()) + sum(
+                    p.numel() for p in group.parameters
+                )
+                max_group_params = max(max_group_params, size)
+
+    total_params = sum(p.numel() for p in model.parameters())
+    assert total_params > 0
+    assert max_group_params / total_params < 0.2
+
+    out = model(input_ids=torch.tensor([[1, 2, 3]]), output_hidden_states=True, use_cache=False)
+    assert len(out.hidden_states) == 5
