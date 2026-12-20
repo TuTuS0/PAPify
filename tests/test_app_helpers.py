@@ -304,6 +304,13 @@ def test_model_selector_helpers() -> None:
     assert app.should_show_hf_banner(SD35_MODEL_ID, None) is True
     assert app.should_show_hf_banner(SD35_MODEL_ID, "hf_tok") is False
 
+    # Picker confirmation flow: None -> changed=True, same -> False, different -> True.
+    assert app.plan_model_selection(app.MODEL_LABEL_LUMINA2, None) == (LUMINA2_MODEL_ID, True)
+    assert app.plan_model_selection(app.MODEL_LABEL_LUMINA2, LUMINA2_MODEL_ID) == (LUMINA2_MODEL_ID, False)
+    assert app.plan_model_selection(app.MODEL_LABEL_SD35, LUMINA2_MODEL_ID) == (SD35_MODEL_ID, True)
+    assert "Lumina-Image 2.0" in app.format_active_model_md(LUMINA2_MODEL_ID)
+    assert LUMINA2_MODEL_ID in app.format_active_model_md(LUMINA2_MODEL_ID)
+
 
 def test_gradio_blocks_three_tabs_if_installed() -> None:
     pytest.importorskip("gradio")
@@ -329,3 +336,26 @@ def test_gradio_blocks_three_tabs_if_installed() -> None:
     assert app.MODEL_LABEL_LUMINA2 in choice_labels
     assert app.MODEL_LABEL_SD35 in choice_labels
     assert model_radios[0]["props"]["value"] == app.MODEL_LABEL_FLUX2_KLEIN
+
+    # Initial screen shows model picker only; workspace stays hidden until confirmed.
+    picker_groups = [
+        comp
+        for comp in components
+        if comp.get("type") == "group" and "model-picker-view" in (comp.get("props", {}).get("elem_classes") or [])
+    ]
+    workspace_groups = [
+        comp
+        for comp in components
+        if comp.get("type") == "group" and "workspace-view" in (comp.get("props", {}).get("elem_classes") or [])
+    ]
+    assert len(picker_groups) == 1 and picker_groups[0]["props"]["visible"] is True
+    assert len(workspace_groups) == 1 and workspace_groups[0]["props"]["visible"] is False
+
+    buttons_by_value = {
+        comp.get("props", {}).get("value"): comp.get("props", {})
+        for comp in components
+        if comp.get("type") == "button"
+    }
+    assert "Confirm & Load Model" in buttons_by_value
+    assert "← Back" in buttons_by_value and buttons_by_value["← Back"]["visible"] is False
+    assert "Change Model" in buttons_by_value

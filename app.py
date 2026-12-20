@@ -138,6 +138,22 @@ CUSTOM_CSS = """
     border: 1px solid rgba(99, 102, 241, 0.3);
     background: rgba(25, 30, 56, 0.55);
 }
+.model-picker-view {
+    max-width: 760px;
+    margin: 1.5rem auto 1rem auto;
+    padding: 1.4rem 1.6rem;
+    border-radius: 14px;
+    border: 1px solid rgba(99, 102, 241, 0.38);
+    background: rgba(25, 30, 56, 0.72);
+}
+.active-model-bar {
+    align-items: center;
+    padding: 0.45rem 0.9rem;
+    margin-bottom: 0.65rem;
+    border-radius: 10px;
+    border: 1px solid rgba(99, 102, 241, 0.3);
+    background: rgba(25, 30, 56, 0.6);
+}
 .model-status-card {
     padding: 0.75rem 1.05rem;
     margin-bottom: 0.75rem;
@@ -219,6 +235,25 @@ def model_defaults_for_choice(choice: str) -> tuple[int, float, int, bool]:
 def should_show_hf_banner(model_id: str, token: str | None) -> bool:
     """Return True only when the selected model is gated and no HF token is available."""
     return model_requires_hf_token(model_id) and (token is None)
+
+
+def plan_model_selection(
+    picked_choice: str,
+    active_model_id: str | None,
+    fallback_model_id: str = DEFAULT_MODEL_ID,
+) -> tuple[str, bool]:
+    """Resolve picked choice and return (model_id, changed) relative to the active model."""
+    picked_id = resolve_ui_model_id(picked_choice, fallback_model_id=fallback_model_id)
+    if active_model_id is None:
+        return picked_id, True
+    return picked_id, resolve_model_id(active_model_id) != picked_id
+
+
+def format_active_model_md(model_id: str) -> str:
+    """Format the compact active-model indicator shown inside the workspace bar."""
+    resolved = resolve_model_id(model_id)
+    display_name = get_model_display_name(resolved)
+    return f"**Active Model:** `{display_name}` (`{resolved}`)"
 
 
 def render_model_status_html(
@@ -571,18 +606,6 @@ def build_app(
     has_image_slider = hasattr(gr, "ImageSlider")
     initial_token = detect_hf_token(hf_token)
 
-    if preload_enabled:
-        if should_show_hf_banner(initial_model_id, initial_token):
-            cache.set_waiting_token(model_id=initial_model_id)
-        else:
-            cache.start_preload(
-                model_id=initial_model_id,
-                use_t5=default_use_t5 if initial_supports_t5 else False,
-                low_vram=default_low_vram,
-                device=device,
-                hf_token=initial_token,
-            )
-
     def _status_outputs() -> tuple[Any, Any, Any, Any, Any]:
         snap = cache.get_status()
         status_str = str(snap["status"])
@@ -603,22 +626,47 @@ def build_app(
             gr.Timer(active=keep_polling),
         )
 
-    def _on_model_change(
-        model_choice: str,
+    def _on_confirm_model(
+        picked_choice: str,
+        active_model_id: str | None,
         use_t5: bool,
         low_vram: bool,
     ) -> tuple[Any, ...]:
-        selected_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
-        steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(model_choice)
+        picked_id, changed = plan_model_selection(
+            picked_choice,
+            active_model_id,
+            fallback_model_id=initial_model_id,
+        )
+        if not changed:
+            status_html_u, btn1_u, btn2_u, btn3_u, timer_u = _status_outputs()
+            return (
+                active_model_id,
+                gr.update(visible=False),
+                gr.update(visible=True),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
+                status_html_u,
+                btn1_u,
+                btn2_u,
+                btn3_u,
+                timer_u,
+            )
+
+        steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(picked_choice)
         active_token = detect_hf_token(hf_token)
-        show_banner = should_show_hf_banner(selected_id, active_token)
+        show_banner = should_show_hf_banner(picked_id, active_token)
 
         if preload_enabled:
             if show_banner:
-                cache.set_waiting_token(model_id=selected_id)
+                cache.set_waiting_token(model_id=picked_id)
             else:
                 cache.start_preload(
-                    model_id=selected_id,
+                    model_id=picked_id,
                     use_t5=bool(use_t5) if supports_t5 else False,
                     low_vram=bool(low_vram),
                     device=device,
@@ -627,6 +675,10 @@ def build_app(
 
         status_html_u, btn1_u, btn2_u, btn3_u, timer_u = _status_outputs()
         return (
+            picked_id,
+            gr.update(visible=False),
+            gr.update(visible=True),
+            format_active_model_md(picked_id),
             gr.update(visible=show_banner),
             gr.update(visible=False),
             steps_def,
@@ -640,9 +692,26 @@ def build_app(
             timer_u,
         )
 
-    def _on_save_hf_token(token_val: str, model_choice: str) -> tuple[Any, ...]:
-        selected_id = resolve_ui_model_id(model_choice, fallback_model_id=initial_model_id)
-        _, _, _, supports_t5 = model_defaults_for_choice(model_choice)
+    def _on_open_model_picker(active_model_id: str | None) -> tuple[Any, Any, Any, str]:
+        current_id = resolve_model_id(active_model_id or initial_model_id)
+        return (
+            gr.update(visible=True),
+            gr.update(visible=False),
+            gr.update(visible=True),
+            model_label_for_id(current_id),
+        )
+
+    def _on_cancel_model_change(active_model_id: str | None) -> tuple[Any, Any, str]:
+        current_id = resolve_model_id(active_model_id or initial_model_id)
+        return (
+            gr.update(visible=False),
+            gr.update(visible=True),
+            model_label_for_id(current_id),
+        )
+
+    def _on_save_hf_token(token_val: str, active_model_id: str | None) -> tuple[Any, ...]:
+        selected_id = resolve_model_id(active_model_id or initial_model_id)
+        _, _, _, supports_t5 = model_defaults_for_choice(model_label_for_id(selected_id))
         ok, message = save_hf_token(token_val)
         if ok:
             if preload_enabled:
@@ -991,344 +1060,350 @@ def build_app(
             """
         )
 
-        with gr.Group(elem_classes=["model-selector-card"]):
+        active_model_state = gr.State(value=None)
+        latest_compare_state = gr.State(value=None)
+        model_status_timer = gr.Timer(value=1.0, active=False)
+
+        with gr.Group(visible=True, elem_classes=["model-picker-view"]) as model_picker_view:
+            gr.Markdown(
+                "### Choose Your Diffusion Model\n"
+                "Select a model to load before entering the workspace. "
+                "Nothing downloads until you click **Confirm & Load Model**.\n\n"
+                "- **FLUX.2 Klein Base 4B** — Apache 2.0, **no HF token**, multi-step + CFG (`~16 GB`)\n"
+                "- **Lumina-Image 2.0** — Apache 2.0, **no HF token**, lightweight 2.6B (`~10.5 GB`)\n"
+                "- **SD 3.5 Medium** — Paper default, requires free HF token (`~6.8 GB`)"
+            )
             model_choice_in = gr.Radio(
                 choices=model_choices,
                 value=initial_model_label,
                 label="Diffusion Model",
-                info="FLUX.2 Klein Base 4B and Lumina-Image 2.0 require no Hugging Face token. Switch to SD 3.5 Medium to reproduce the paper default.",
-            )
-
-        with gr.Group(
-            visible=should_show_hf_banner(initial_model_id, initial_token),
-            elem_classes=["hf-setup-banner"],
-        ) as hf_setup_group:
-            gr.Markdown(
-                "### First-Time Setup — Connect Hugging Face (one-time, SD 3.5 Medium only)\n"
-                "1. Accept the free license on "
-                "[stabilityai/stable-diffusion-3.5-medium](https://huggingface.co/stabilityai/stable-diffusion-3.5-medium).\n"
-                "2. Create a free **Read** token at "
-                "[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) "
-                "and paste it below (saved once locally — no terminal needed)."
             )
             with gr.Row():
-                hf_token_in = gr.Textbox(
-                    label="Hugging Face Token",
-                    placeholder="hf_...",
-                    type="password",
-                    scale=4,
+                confirm_model_btn = gr.Button("Confirm & Load Model", variant="primary", size="lg", scale=2)
+                back_to_workspace_btn = gr.Button(
+                    "← Back",
+                    variant="secondary",
+                    size="lg",
+                    scale=1,
+                    visible=False,
                 )
-                hf_save_btn = gr.Button("Connect & Save", variant="primary", scale=1)
-            hf_status_md = gr.Markdown("")
 
-        initial_snap = cache.get_status()
-        initial_status_html = render_model_status_html(
-            str(initial_snap["status"]),
-            str(initial_snap["message"]),
-            initial_snap["elapsed_s"],
-            model_name=str(initial_snap.get("model_name") or "") or get_model_display_name(initial_model_id),
-        )
-        initial_can_generate = (not preload_enabled) or cache.is_ready()
+        initial_can_generate = not preload_enabled
 
-        hf_connected_md = gr.Markdown("", visible=False)
-        model_status_html = gr.HTML(
-            value=initial_status_html,
-            visible=preload_enabled and bool(initial_status_html),
-        )
-        model_status_timer = gr.Timer(
-            value=1.0,
-            active=preload_enabled and str(initial_snap["status"]) == "loading",
-        )
+        with gr.Group(visible=False, elem_classes=["workspace-view"]) as workspace_view:
+            with gr.Row(elem_classes=["active-model-bar"]):
+                active_model_md = gr.Markdown(format_active_model_md(initial_model_id), scale=4)
+                change_model_btn = gr.Button("Change Model", variant="secondary", scale=0)
 
-        latest_compare_state = gr.State(value=None)
+            with gr.Group(visible=False, elem_classes=["hf-setup-banner"]) as hf_setup_group:
+                gr.Markdown(
+                    "### First-Time Setup — Connect Hugging Face (one-time, SD 3.5 Medium only)\n"
+                    "1. Accept the free license on "
+                    "[stabilityai/stable-diffusion-3.5-medium](https://huggingface.co/stabilityai/stable-diffusion-3.5-medium).\n"
+                    "2. Create a free **Read** token at "
+                    "[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) "
+                    "and paste it below (saved once locally — no terminal needed)."
+                )
+                with gr.Row():
+                    hf_token_in = gr.Textbox(
+                        label="Hugging Face Token",
+                        placeholder="hf_...",
+                        type="password",
+                        scale=4,
+                    )
+                    hf_save_btn = gr.Button("Connect & Save", variant="primary", scale=1)
+                hf_status_md = gr.Markdown("")
 
-        with gr.Tabs():
-            # TAB 1: Text-to-Pixel-Art
-            with gr.Tab("Text-to-Pixel-Art"):
-                with gr.Row(equal_height=False):
-                    with gr.Column(scale=5):
-                        prompt_in = gr.Textbox(
-                            label="Prompt",
-                            placeholder="a red panda wizard casting a fireball, pixel art",
-                            lines=3,
-                        )
-                        neg_prompt_in = gr.Textbox(
-                            label="Negative Prompt",
-                            placeholder="blurry, anti-aliased, 3d render, watermark",
-                            lines=1,
-                        )
-                        grid_in = gr.Radio(
-                            choices=GRID_CHOICES,
-                            value="64×64",
-                            label="Grid Preset (1-click)",
-                        )
-                        color_mode_in = gr.Radio(
-                            choices=COLOR_MODES,
-                            value=COLOR_MODE_AUTO,
-                            label="Color Mode",
-                        )
-                        num_colors_in = gr.Slider(
-                            minimum=4,
-                            maximum=64,
-                            value=16,
-                            step=1,
-                            label="Auto Colors (K-means)",
-                            visible=True,
-                        )
-                        palette_choice_in = gr.Dropdown(
-                            choices=PALETTE_CHOICES,
-                            value="PICO-8",
-                            label="Palette Preset",
-                            visible=False,
-                        )
-                        custom_hex_in = gr.Textbox(
-                            label="Custom Hex Colors",
-                            placeholder="#1a1c2c, #5d275d, #b13e53, #ef7d57, #ffcd75",
-                            visible=False,
-                        )
-                        palette_file_in = gr.File(
-                            label="Upload Palette (.pal / .gpl / .hex / .json)",
-                            file_types=[".pal", ".gpl", ".hex", ".txt", ".json"],
-                            type="filepath",
-                            visible=False,
-                        )
-                        with gr.Row():
-                            seed_in = gr.Number(value=23, precision=0, label="Seed", scale=2)
-                            rand_seed_in = gr.Checkbox(value=False, label="Random Seed", scale=1)
-                            upscale_in = gr.Radio(choices=UPSCALE_CHOICES, value="×8", label="HD Upscale", scale=2)
+            hf_connected_md = gr.Markdown("", visible=False)
+            model_status_html = gr.HTML(value="", visible=False)
 
-                        with gr.Accordion("Advanced Settings", open=False):
+            with gr.Tabs():
+                # TAB 1: Text-to-Pixel-Art
+                with gr.Tab("Text-to-Pixel-Art"):
+                    with gr.Row(equal_height=False):
+                        with gr.Column(scale=5):
+                            prompt_in = gr.Textbox(
+                                label="Prompt",
+                                placeholder="a red panda wizard casting a fireball, pixel art",
+                                lines=3,
+                            )
+                            neg_prompt_in = gr.Textbox(
+                                label="Negative Prompt",
+                                placeholder="blurry, anti-aliased, 3d render, watermark",
+                                lines=1,
+                            )
+                            grid_in = gr.Radio(
+                                choices=GRID_CHOICES,
+                                value="64×64",
+                                label="Grid Preset (1-click)",
+                            )
+                            color_mode_in = gr.Radio(
+                                choices=COLOR_MODES,
+                                value=COLOR_MODE_AUTO,
+                                label="Color Mode",
+                            )
+                            num_colors_in = gr.Slider(
+                                minimum=4,
+                                maximum=64,
+                                value=16,
+                                step=1,
+                                label="Auto Colors (K-means)",
+                                visible=True,
+                            )
+                            palette_choice_in = gr.Dropdown(
+                                choices=PALETTE_CHOICES,
+                                value="PICO-8",
+                                label="Palette Preset",
+                                visible=False,
+                            )
+                            custom_hex_in = gr.Textbox(
+                                label="Custom Hex Colors",
+                                placeholder="#1a1c2c, #5d275d, #b13e53, #ef7d57, #ffcd75",
+                                visible=False,
+                            )
+                            palette_file_in = gr.File(
+                                label="Upload Palette (.pal / .gpl / .hex / .json)",
+                                file_types=[".pal", ".gpl", ".hex", ".txt", ".json"],
+                                type="filepath",
+                                visible=False,
+                            )
                             with gr.Row():
-                                pixel_size_in = gr.Number(value=8, precision=0, label="Pixel Block Size (p)")
-                                k_skip_in = gr.Slider(
-                                    minimum=1,
-                                    maximum=15,
-                                    value=initial_k_skip,
-                                    step=1,
-                                    label="k_skip (PAP freq)",
-                                )
-                            with gr.Row():
-                                steps_in = gr.Slider(
-                                    minimum=4,
-                                    maximum=100,
-                                    value=initial_steps,
-                                    step=1,
-                                    label="Steps",
-                                )
-                                cfg_in = gr.Slider(
-                                    minimum=1.0,
-                                    maximum=12.0,
-                                    value=initial_cfg,
-                                    step=0.5,
-                                    label="CFG Scale",
-                                )
-                            with gr.Row():
-                                t_start_in = gr.Slider(minimum=0.1, maximum=1.0, value=0.6, step=0.05, label="t_start")
-                                flow_shift_1_in = gr.Number(value=3.0, label="flow_shift_1")
-                                flow_shift_2_in = gr.Number(value=12.0, label="flow_shift_2")
-                            with gr.Row():
-                                gif_in = gr.Checkbox(value=False, label="Record Stage 2 GIF")
-                                use_t5_in = gr.Checkbox(
-                                    value=default_use_t5 if initial_supports_t5 else False,
-                                    label="Enable T5-XXL (more VRAM)",
-                                    visible=initial_supports_t5,
-                                )
-                                low_vram_in = gr.Checkbox(value=default_low_vram, label="Low VRAM Mode")
+                                seed_in = gr.Number(value=23, precision=0, label="Seed", scale=2)
+                                rand_seed_in = gr.Checkbox(value=False, label="Random Seed", scale=1)
+                                upscale_in = gr.Radio(choices=UPSCALE_CHOICES, value="×8", label="HD Upscale", scale=2)
 
-                        generate_btn = gr.Button(
-                            "Generate Pixel Art",
-                            variant="primary",
-                            size="lg",
-                            interactive=initial_can_generate,
+                            with gr.Accordion("Advanced Settings", open=False):
+                                with gr.Row():
+                                    pixel_size_in = gr.Number(value=8, precision=0, label="Pixel Block Size (p)")
+                                    k_skip_in = gr.Slider(
+                                        minimum=1,
+                                        maximum=15,
+                                        value=initial_k_skip,
+                                        step=1,
+                                        label="k_skip (PAP freq)",
+                                    )
+                                with gr.Row():
+                                    steps_in = gr.Slider(
+                                        minimum=4,
+                                        maximum=100,
+                                        value=initial_steps,
+                                        step=1,
+                                        label="Steps",
+                                    )
+                                    cfg_in = gr.Slider(
+                                        minimum=1.0,
+                                        maximum=12.0,
+                                        value=initial_cfg,
+                                        step=0.5,
+                                        label="CFG Scale",
+                                    )
+                                with gr.Row():
+                                    t_start_in = gr.Slider(minimum=0.1, maximum=1.0, value=0.6, step=0.05, label="t_start")
+                                    flow_shift_1_in = gr.Number(value=3.0, label="flow_shift_1")
+                                    flow_shift_2_in = gr.Number(value=12.0, label="flow_shift_2")
+                                with gr.Row():
+                                    gif_in = gr.Checkbox(value=False, label="Record Stage 2 GIF")
+                                    use_t5_in = gr.Checkbox(
+                                        value=default_use_t5 if initial_supports_t5 else False,
+                                        label="Enable T5-XXL (more VRAM)",
+                                        visible=initial_supports_t5,
+                                    )
+                                    low_vram_in = gr.Checkbox(value=default_low_vram, label="Low VRAM Mode")
+
+                            generate_btn = gr.Button(
+                                "Generate Pixel Art",
+                                variant="primary",
+                                size="lg",
+                                interactive=initial_can_generate,
+                            )
+
+                        with gr.Column(scale=5):
+                            output_preview = gr.Image(
+                                label="Result (Nearest-Neighbor Preview)",
+                                type="pil",
+                                interactive=False,
+                                elem_classes=["pixel-art-preview"],
+                            )
+                            with gr.Row():
+                                native_dl = gr.DownloadButton("Download Native PNG", visible=False)
+                                hd_dl = gr.DownloadButton("Download HD PNG", visible=False)
+                            swatch_out = gr.Image(
+                                label="Active Palette",
+                                type="pil",
+                                interactive=False,
+                                height=52,
+                            )
+                            meta_out = gr.Markdown("Ready. Enter a prompt and click **Generate Pixel Art**.")
+                            gif_out = gr.File(label="Stage 2 Progression GIF", visible=False)
+
+                    gr.Examples(
+                        examples=EXAMPLE_PROMPTS,
+                        inputs=[prompt_in, grid_in, color_mode_in, num_colors_in, palette_choice_in],
+                        label="Example Prompts",
+                    )
+
+                    grid_in.change(
+                        fn=_on_grid_change,
+                        inputs=[grid_in],
+                        outputs=[pixel_size_in, num_colors_in, flow_shift_2_in],
+                    )
+                    for trigger in (color_mode_in, palette_choice_in):
+                        trigger.change(
+                            fn=_sync_palette_controls,
+                            inputs=[color_mode_in, palette_choice_in, custom_hex_in, palette_file_in],
+                            outputs=[num_colors_in, palette_choice_in, custom_hex_in, palette_file_in, swatch_out],
+                        )
+                    for trigger in (custom_hex_in, palette_file_in):
+                        trigger.change(
+                            fn=preview_palette_swatch,
+                            inputs=[color_mode_in, palette_choice_in, custom_hex_in, palette_file_in],
+                            outputs=[swatch_out],
                         )
 
-                    with gr.Column(scale=5):
-                        output_preview = gr.Image(
-                            label="Result (Nearest-Neighbor Preview)",
+                # TAB 2: Batch Prompts
+                with gr.Tab("Batch Prompts"):
+                    with gr.Row():
+                        with gr.Column(scale=5):
+                            batch_prompts_in = gr.Textbox(
+                                label="Prompts (one per line)",
+                                placeholder="a cozy woodland cottage\na pixel art treasure chest\na glowing mana potion bottle",
+                                lines=8,
+                            )
+                            batch_neg_in = gr.Textbox(label="Shared Negative Prompt", lines=1)
+                            with gr.Row():
+                                batch_grid_in = gr.Radio(choices=GRID_CHOICES, value="64×64", label="Grid Preset")
+                                batch_upscale_in = gr.Radio(choices=UPSCALE_CHOICES, value="×8", label="HD Upscale")
+                            with gr.Row():
+                                batch_color_mode_in = gr.Radio(choices=COLOR_MODES, value=COLOR_MODE_AUTO, label="Color Mode")
+                                batch_colors_in = gr.Slider(minimum=4, maximum=64, value=16, step=1, label="Colors (K)")
+                            batch_palette_in = gr.Dropdown(
+                                choices=PALETTE_CHOICES,
+                                value="PICO-8",
+                                label="Palette Preset",
+                                visible=False,
+                            )
+                            with gr.Row():
+                                batch_seed_in = gr.Number(value=23, precision=0, label="Base Seed")
+                                batch_seed_mode_in = gr.Radio(choices=["roll", "fixed", "rand"], value="roll", label="Seed Mode")
+                            batch_run_btn = gr.Button(
+                                "Run Batch & Export ZIP",
+                                variant="primary",
+                                size="lg",
+                                interactive=initial_can_generate,
+                            )
+                        with gr.Column(scale=5):
+                            batch_gallery = gr.Gallery(
+                                label="Generated Sprites",
+                                columns=3,
+                                object_fit="contain",
+                                elem_classes=["pixel-art-preview"],
+                            )
+                            batch_zip_dl = gr.DownloadButton("Download Batch ZIP (Native + HD)", visible=False)
+                            batch_status_md = gr.Markdown("Paste prompts (one per line) to generate a sprite pack.")
+
+                    batch_color_mode_in.change(
+                        fn=lambda m: (gr.update(visible=m == COLOR_MODE_AUTO), gr.update(visible=m == COLOR_MODE_FIXED)),
+                        inputs=[batch_color_mode_in],
+                        outputs=[batch_colors_in, batch_palette_in],
+                    )
+                    batch_run_btn.click(
+                        fn=_run_batch,
+                        inputs=[
+                            active_model_state,
+                            batch_prompts_in,
+                            batch_neg_in,
+                            batch_grid_in,
+                            batch_color_mode_in,
+                            batch_colors_in,
+                            batch_palette_in,
+                            batch_seed_in,
+                            batch_seed_mode_in,
+                            batch_upscale_in,
+                            use_t5_in,
+                            low_vram_in,
+                        ],
+                        outputs=[batch_gallery, batch_zip_dl, batch_status_md],
+                    )
+
+                # TAB 3: Comparateur
+                with gr.Tab("Comparateur"):
+                    compare_mode_in = gr.Radio(
+                        choices=COMPARE_MODES,
+                        value=COMPARE_RAW_VS_FINAL,
+                        label="Comparison Pair",
+                    )
+                    if has_image_slider:
+                        compare_slider: Any = gr.ImageSlider(
+                            label="Before / After Slider",
                             type="pil",
                             interactive=False,
                             elem_classes=["pixel-art-preview"],
                         )
-                        with gr.Row():
-                            native_dl = gr.DownloadButton("Download Native PNG", visible=False)
-                            hd_dl = gr.DownloadButton("Download HD PNG", visible=False)
-                        swatch_out = gr.Image(
-                            label="Active Palette",
+                    else:
+                        compare_slider = gr.State(value=None)
+
+                    with gr.Row():
+                        cmp_x0 = gr.Image(
+                            label="Stage 1 Raw (x0)",
                             type="pil",
                             interactive=False,
-                            height=52,
-                        )
-                        meta_out = gr.Markdown("Ready. Enter a prompt and click **Generate Pixel Art**.")
-                        gif_out = gr.File(label="Stage 2 Progression GIF", visible=False)
-
-                gr.Examples(
-                    examples=EXAMPLE_PROMPTS,
-                    inputs=[prompt_in, grid_in, color_mode_in, num_colors_in, palette_choice_in],
-                    label="Example Prompts",
-                )
-
-                grid_in.change(
-                    fn=_on_grid_change,
-                    inputs=[grid_in],
-                    outputs=[pixel_size_in, num_colors_in, flow_shift_2_in],
-                )
-                for trigger in (color_mode_in, palette_choice_in):
-                    trigger.change(
-                        fn=_sync_palette_controls,
-                        inputs=[color_mode_in, palette_choice_in, custom_hex_in, palette_file_in],
-                        outputs=[num_colors_in, palette_choice_in, custom_hex_in, palette_file_in, swatch_out],
-                    )
-                for trigger in (custom_hex_in, palette_file_in):
-                    trigger.change(
-                        fn=preview_palette_swatch,
-                        inputs=[color_mode_in, palette_choice_in, custom_hex_in, palette_file_in],
-                        outputs=[swatch_out],
-                    )
-
-            # TAB 2: Batch Prompts
-            with gr.Tab("Batch Prompts"):
-                with gr.Row():
-                    with gr.Column(scale=5):
-                        batch_prompts_in = gr.Textbox(
-                            label="Prompts (one per line)",
-                            placeholder="a cozy woodland cottage\na pixel art treasure chest\na glowing mana potion bottle",
-                            lines=8,
-                        )
-                        batch_neg_in = gr.Textbox(label="Shared Negative Prompt", lines=1)
-                        with gr.Row():
-                            batch_grid_in = gr.Radio(choices=GRID_CHOICES, value="64×64", label="Grid Preset")
-                            batch_upscale_in = gr.Radio(choices=UPSCALE_CHOICES, value="×8", label="HD Upscale")
-                        with gr.Row():
-                            batch_color_mode_in = gr.Radio(choices=COLOR_MODES, value=COLOR_MODE_AUTO, label="Color Mode")
-                            batch_colors_in = gr.Slider(minimum=4, maximum=64, value=16, step=1, label="Colors (K)")
-                        batch_palette_in = gr.Dropdown(
-                            choices=PALETTE_CHOICES,
-                            value="PICO-8",
-                            label="Palette Preset",
-                            visible=False,
-                        )
-                        with gr.Row():
-                            batch_seed_in = gr.Number(value=23, precision=0, label="Base Seed")
-                            batch_seed_mode_in = gr.Radio(choices=["roll", "fixed", "rand"], value="roll", label="Seed Mode")
-                        batch_run_btn = gr.Button(
-                            "Run Batch & Export ZIP",
-                            variant="primary",
-                            size="lg",
-                            interactive=initial_can_generate,
-                        )
-                    with gr.Column(scale=5):
-                        batch_gallery = gr.Gallery(
-                            label="Generated Sprites",
-                            columns=3,
-                            object_fit="contain",
                             elem_classes=["pixel-art-preview"],
                         )
-                        batch_zip_dl = gr.DownloadButton("Download Batch ZIP (Native + HD)", visible=False)
-                        batch_status_md = gr.Markdown("Paste prompts (one per line) to generate a sprite pack.")
+                        cmp_x0_pap = gr.Image(
+                            label="Direct PAP (x0_pap)",
+                            type="pil",
+                            interactive=False,
+                            elem_classes=["pixel-art-preview"],
+                        )
+                        cmp_final = gr.Image(
+                            label="PAPify Final (x_end_PAP)",
+                            type="pil",
+                            interactive=False,
+                            elem_classes=["pixel-art-preview"],
+                        )
+                    cmp_meta_md = gr.Markdown("Generate in **Text-to-Pixel-Art** or run a quick comparison below.")
 
-                batch_color_mode_in.change(
-                    fn=lambda m: (gr.update(visible=m == COLOR_MODE_AUTO), gr.update(visible=m == COLOR_MODE_FIXED)),
-                    inputs=[batch_color_mode_in],
-                    outputs=[batch_colors_in, batch_palette_in],
-                )
-                batch_run_btn.click(
-                    fn=_run_batch,
-                    inputs=[
-                        model_choice_in,
-                        batch_prompts_in,
-                        batch_neg_in,
-                        batch_grid_in,
-                        batch_color_mode_in,
-                        batch_colors_in,
-                        batch_palette_in,
-                        batch_seed_in,
-                        batch_seed_mode_in,
-                        batch_upscale_in,
-                        use_t5_in,
-                        low_vram_in,
-                    ],
-                    outputs=[batch_gallery, batch_zip_dl, batch_status_md],
-                )
+                    with gr.Accordion("Run a New Comparison Directly", open=False):
+                        with gr.Row():
+                            cmp_prompt_in = gr.Textbox(label="Prompt", placeholder="isometric pixel art castle", scale=3)
+                            cmp_grid_in = gr.Radio(choices=GRID_CHOICES, value="64×64", label="Grid", scale=2)
+                        with gr.Row():
+                            cmp_color_mode_in = gr.Radio(choices=COLOR_MODES, value=COLOR_MODE_AUTO, label="Color Mode")
+                            cmp_colors_in = gr.Slider(minimum=4, maximum=64, value=16, step=1, label="Colors (K)")
+                            cmp_palette_in = gr.Dropdown(choices=PALETTE_CHOICES, value="PICO-8", label="Palette")
+                            cmp_seed_in = gr.Number(value=23, precision=0, label="Seed")
+                        cmp_run_btn = gr.Button(
+                            "Generate Comparison",
+                            variant="primary",
+                            interactive=initial_can_generate,
+                        )
 
-            # TAB 3: Comparateur
-            with gr.Tab("Comparateur"):
-                compare_mode_in = gr.Radio(
-                    choices=COMPARE_MODES,
-                    value=COMPARE_RAW_VS_FINAL,
-                    label="Comparison Pair",
-                )
-                if has_image_slider:
-                    compare_slider: Any = gr.ImageSlider(
-                        label="Before / After Slider",
-                        type="pil",
-                        interactive=False,
-                        elem_classes=["pixel-art-preview"],
+                    compare_mode_in.change(
+                        fn=_update_slider,
+                        inputs=[latest_compare_state, compare_mode_in],
+                        outputs=[compare_slider],
                     )
-                else:
-                    compare_slider = gr.State(value=None)
-
-                with gr.Row():
-                    cmp_x0 = gr.Image(
-                        label="Stage 1 Raw (x0)",
-                        type="pil",
-                        interactive=False,
-                        elem_classes=["pixel-art-preview"],
+                    cmp_run_btn.click(
+                        fn=_run_compare,
+                        inputs=[
+                            active_model_state,
+                            cmp_prompt_in,
+                            cmp_grid_in,
+                            cmp_color_mode_in,
+                            cmp_colors_in,
+                            cmp_palette_in,
+                            cmp_seed_in,
+                            compare_mode_in,
+                            use_t5_in,
+                            low_vram_in,
+                        ],
+                        outputs=[latest_compare_state, compare_slider, cmp_x0, cmp_x0_pap, cmp_final, cmp_meta_md],
                     )
-                    cmp_x0_pap = gr.Image(
-                        label="Direct PAP (x0_pap)",
-                        type="pil",
-                        interactive=False,
-                        elem_classes=["pixel-art-preview"],
-                    )
-                    cmp_final = gr.Image(
-                        label="PAPify Final (x_end_PAP)",
-                        type="pil",
-                        interactive=False,
-                        elem_classes=["pixel-art-preview"],
-                    )
-                cmp_meta_md = gr.Markdown("Generate in **Text-to-Pixel-Art** or run a quick comparison below.")
-
-                with gr.Accordion("Run a New Comparison Directly", open=False):
-                    with gr.Row():
-                        cmp_prompt_in = gr.Textbox(label="Prompt", placeholder="isometric pixel art castle", scale=3)
-                        cmp_grid_in = gr.Radio(choices=GRID_CHOICES, value="64×64", label="Grid", scale=2)
-                    with gr.Row():
-                        cmp_color_mode_in = gr.Radio(choices=COLOR_MODES, value=COLOR_MODE_AUTO, label="Color Mode")
-                        cmp_colors_in = gr.Slider(minimum=4, maximum=64, value=16, step=1, label="Colors (K)")
-                        cmp_palette_in = gr.Dropdown(choices=PALETTE_CHOICES, value="PICO-8", label="Palette")
-                        cmp_seed_in = gr.Number(value=23, precision=0, label="Seed")
-                    cmp_run_btn = gr.Button(
-                        "Generate Comparison",
-                        variant="primary",
-                        interactive=initial_can_generate,
-                    )
-
-                compare_mode_in.change(
-                    fn=_update_slider,
-                    inputs=[latest_compare_state, compare_mode_in],
-                    outputs=[compare_slider],
-                )
-                cmp_run_btn.click(
-                    fn=_run_compare,
-                    inputs=[
-                        model_choice_in,
-                        cmp_prompt_in,
-                        cmp_grid_in,
-                        cmp_color_mode_in,
-                        cmp_colors_in,
-                        cmp_palette_in,
-                        cmp_seed_in,
-                        compare_mode_in,
-                        use_t5_in,
-                        low_vram_in,
-                    ],
-                    outputs=[latest_compare_state, compare_slider, cmp_x0, cmp_x0_pap, cmp_final, cmp_meta_md],
-                )
 
         generate_btn.click(
             fn=_run_single_generation,
             inputs=[
-                model_choice_in,
+                active_model_state,
                 prompt_in,
                 neg_prompt_in,
                 grid_in,
@@ -1366,10 +1441,14 @@ def build_app(
             ],
         )
 
-        model_choice_in.change(
-            fn=_on_model_change,
-            inputs=[model_choice_in, use_t5_in, low_vram_in],
+        confirm_model_btn.click(
+            fn=_on_confirm_model,
+            inputs=[model_choice_in, active_model_state, use_t5_in, low_vram_in],
             outputs=[
+                active_model_state,
+                model_picker_view,
+                workspace_view,
+                active_model_md,
                 hf_setup_group,
                 hf_connected_md,
                 steps_in,
@@ -1384,9 +1463,21 @@ def build_app(
             ],
         )
 
+        change_model_btn.click(
+            fn=_on_open_model_picker,
+            inputs=[active_model_state],
+            outputs=[model_picker_view, workspace_view, back_to_workspace_btn, model_choice_in],
+        )
+
+        back_to_workspace_btn.click(
+            fn=_on_cancel_model_change,
+            inputs=[active_model_state],
+            outputs=[model_picker_view, workspace_view, model_choice_in],
+        )
+
         hf_save_btn.click(
             fn=_on_save_hf_token,
-            inputs=[hf_token_in, model_choice_in],
+            inputs=[hf_token_in, active_model_state],
             outputs=[
                 hf_setup_group,
                 hf_token_in,
