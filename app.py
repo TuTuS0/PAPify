@@ -345,6 +345,11 @@ def parse_app_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not automatically open the Web UI in your browser.",
     )
+    parser.add_argument(
+        "--no-inline",
+        action="store_true",
+        help="Do not embed the Web UI inline in notebooks (Colab).",
+    )
     vram_group = parser.add_mutually_exclusive_group()
     vram_group.add_argument("--lowvram", dest="low_vram", action="store_true", default=None, help="Force low-VRAM mode.")
     vram_group.add_argument("--no-lowvram", dest="low_vram", action="store_false", help="Disable low-VRAM mode.")
@@ -1017,8 +1022,8 @@ def build_app(
     return demo
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Launch the PAPify Gradio Web UI."""
+def main(argv: Sequence[str] | None = None, *, prevent_thread_lock: bool = False) -> Any:
+    """Launch the PAPify Gradio Web UI and return Gradio's launch tuple."""
     args = parse_app_args(argv)
     low_vram = bool(args.low_vram) if args.low_vram is not None else False
     demo = build_app(
@@ -1038,6 +1043,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             host=args.host,
         ),
     }
+    if args.no_inline:
+        launch_kwargs["inline"] = False
+    if prevent_thread_lock:
+        launch_kwargs["prevent_thread_lock"] = True
     import gradio as gr
 
     launch_sig = inspect.signature(demo.launch)
@@ -1047,7 +1056,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         launch_kwargs["theme"] = gr.themes.Soft(primary_hue="indigo", secondary_hue="cyan", neutral_hue="slate")
     if "css" in launch_sig.parameters and "css" not in inspect.signature(gr.Blocks.__init__).parameters:
         launch_kwargs["css"] = CUSTOM_CSS
-    demo.queue().launch(**launch_kwargs)
+    return demo.queue().launch(**launch_kwargs)
 
 
 if __name__ == "__main__":

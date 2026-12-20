@@ -88,12 +88,13 @@ def test_select_comparison_pair() -> None:
 
 
 def test_parse_app_args_and_zero_gpu_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    args = app.parse_app_args(["--share", "--lowvram", "--port", "7861", "--use-t5", "--no-browser"])
+    args = app.parse_app_args(["--share", "--lowvram", "--port", "7861", "--use-t5", "--no-browser", "--no-inline"])
     assert args.share is True
     assert args.low_vram is True
     assert args.port == 7861
     assert args.use_t5 is True
     assert args.no_browser is True
+    assert args.no_inline is True
 
     monkeypatch.delenv("SPACE_ID", raising=False)
 
