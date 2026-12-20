@@ -88,13 +88,16 @@ def test_select_comparison_pair() -> None:
 
 
 def test_parse_app_args_and_zero_gpu_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    args = app.parse_app_args(["--share", "--lowvram", "--port", "7861", "--use-t5", "--no-browser", "--no-inline"])
+    args = app.parse_app_args(
+        ["--share", "--lowvram", "--port", "7861", "--use-t5", "--no-browser", "--no-inline", "--no-preload"]
+    )
     assert args.share is True
     assert args.low_vram is True
     assert args.port == 7861
     assert args.use_t5 is True
     assert args.no_browser is True
     assert args.no_inline is True
+    assert args.no_preload is True
 
     monkeypatch.delenv("SPACE_ID", raising=False)
 
@@ -190,6 +193,79 @@ def test_should_open_browser(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("COLAB_RELEASE_TAG", "release-colab")
     assert app.should_open_browser(share=False, no_browser=False, host="127.0.0.1") is False
+
+
+def test_pipeline_cache_preload_lifecycle() -> None:
+    import threading
+    import time
+
+    from papify.utils.cache import PipelineCache
+
+    cache = PipelineCache()
+    assert cache.get_status()["status"] == "idle"
+    assert cache.is_ready() is False
+
+    cache.set_waiting_token()
+    assert cache.get_status()["status"] == "waiting_token"
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_loader(**kwargs):
+        del kwargs
+        started.set()
+        release.wait(timeout=5.0)
+        return object()
+
+    assert cache.start_preload("model-a", loader=slow_loader) is True
+    assert started.wait(timeout=5.0)
+    snap = cache.get_status()
+    assert snap["status"] == "loading"
+    assert snap["elapsed_s"] is not None
+    assert cache.start_preload("model-a", loader=slow_loader) is False
+
+    release.set()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not cache.is_ready():
+        time.sleep(0.01)
+    assert cache.is_ready() is True
+    assert cache.get_status()["status"] == "ready"
+    assert cache.start_preload("model-a", loader=slow_loader) is False
+
+    # Error path records status and message cleanly.
+    err_cache = PipelineCache()
+
+    def failing_loader(**kwargs):
+        del kwargs
+        raise RuntimeError("boom")
+
+    assert err_cache.start_preload("model-b", loader=failing_loader) is True
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and err_cache.get_status()["status"] == "loading":
+        time.sleep(0.01)
+    err_snap = err_cache.get_status()
+    assert err_snap["status"] == "error"
+    assert err_snap["error"] == "boom"
+    assert err_cache.is_ready() is False
+
+
+def test_render_model_status_html() -> None:
+    assert app.render_model_status_html("idle", "") == ""
+
+    loading = app.render_model_status_html("loading", "Fetching weights", elapsed_s=12.4)
+    assert "model-progress-bar" in loading
+    assert "12s" in loading
+    assert "Fetching weights" in loading
+
+    waiting = app.render_model_status_html("waiting_token", "Connect HF token")
+    assert "Waiting for Hugging Face token" in waiting
+
+    ready = app.render_model_status_html("ready", "ok")
+    assert "Model ready" in ready
+
+    err = app.render_model_status_html("error", "<script>alert(1)</script>")
+    assert "<script>" not in err
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in err
 
 
 def test_gradio_blocks_three_tabs_if_installed() -> None:

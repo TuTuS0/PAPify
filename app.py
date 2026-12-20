@@ -12,6 +12,7 @@ inside a Space (`SPACE_ID` env var set).
 from __future__ import annotations
 
 import argparse
+import html
 import inspect
 import os
 import re
@@ -106,7 +107,97 @@ CUSTOM_CSS = """
     border: 1px solid rgba(245, 158, 11, 0.45);
     background: rgba(245, 158, 11, 0.08);
 }
+.model-status-card {
+    padding: 0.75rem 1.05rem;
+    margin-bottom: 0.75rem;
+    border-radius: 12px;
+    border: 1px solid rgba(99, 102, 241, 0.35);
+    background: rgba(25, 30, 56, 0.85);
+    color: #f4f6ff;
+    font-size: 0.92rem;
+}
+.model-status-card.ready {
+    border-color: rgba(16, 185, 129, 0.45);
+    background: rgba(16, 185, 129, 0.12);
+    color: #d1fae5;
+    padding: 0.5rem 0.95rem;
+}
+.model-status-card.waiting {
+    border-color: rgba(245, 158, 11, 0.4);
+    background: rgba(245, 158, 11, 0.08);
+}
+.model-status-card.error {
+    border-color: rgba(239, 68, 68, 0.5);
+    background: rgba(239, 68, 68, 0.12);
+    color: #fee2e2;
+}
+.model-status-title {
+    font-weight: 700;
+    margin-bottom: 0.2rem;
+}
+.model-status-sub {
+    font-size: 0.82rem;
+    opacity: 0.85;
+}
+.model-progress-track {
+    width: 100%;
+    height: 7px;
+    margin-top: 0.55rem;
+    border-radius: 999px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.12);
+}
+.model-progress-bar {
+    width: 38%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1 0%, #22d3ee 100%);
+    animation: papify-loading-slide 1.35s ease-in-out infinite;
+}
+@keyframes papify-loading-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(300%); }
+}
 """
+
+
+def render_model_status_html(
+    status: str,
+    message: str,
+    elapsed_s: float | None = None,
+) -> str:
+    """Render an HTML status card + animated progress bar for model loading state."""
+    safe_msg = html.escape(message or "")
+    if status == "loading":
+        elapsed_label = f" ({int(elapsed_s)}s)" if elapsed_s is not None else ""
+        return (
+            f'<div class="model-status-card loading">'
+            f'<div class="model-status-title">&#x23F3; Loading SD 3.5 Medium...{elapsed_label}</div>'
+            f'<div class="model-status-sub">{safe_msg} — Generation buttons are disabled until loading finishes.</div>'
+            f'<div class="model-progress-track"><div class="model-progress-bar"></div></div>'
+            f'</div>'
+        )
+    if status == "waiting_token":
+        return (
+            f'<div class="model-status-card waiting">'
+            f'<div class="model-status-title">&#x1F512; Waiting for Hugging Face token</div>'
+            f'<div class="model-status-sub">{safe_msg} Generation unlocks automatically once the model finishes loading.</div>'
+            f'</div>'
+        )
+    if status == "ready":
+        return (
+            '<div class="model-status-card ready">'
+            '&#x2705; <strong>Model ready</strong> &#x2014; SD 3.5 Medium is loaded and ready to generate.'
+            '</div>'
+        )
+    if status == "error":
+        return (
+            f'<div class="model-status-card error">'
+            f'<div class="model-status-title">&#x26A0;&#xFE0F; Could not preload model</div>'
+            f'<div class="model-status-sub">{safe_msg} Check your Hugging Face license/token and try generating again.</div>'
+            f'</div>'
+        )
+    return ""
 
 
 def detect_hf_token(explicit_token: str | None = None) -> str | None:
@@ -350,6 +441,11 @@ def parse_app_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Do not embed the Web UI inline in notebooks (Colab).",
     )
+    parser.add_argument(
+        "--no-preload",
+        action="store_true",
+        help="Disable automatic background model preloading at startup.",
+    )
     vram_group = parser.add_mutually_exclusive_group()
     vram_group.add_argument("--lowvram", dest="low_vram", action="store_true", default=None, help="Force low-VRAM mode.")
     vram_group.add_argument("--no-lowvram", dest="low_vram", action="store_false", help="Disable low-VRAM mode.")
@@ -389,6 +485,7 @@ def build_app(
     default_use_t5: bool = False,
     device: str | None = None,
     hf_token: str | None = None,
+    auto_preload: bool = False,
 ) -> Any:
     """Build and return the Gradio 5+ Blocks application (3 V1 tabs only)."""
     import gradio as gr
@@ -397,21 +494,68 @@ def build_app(
     export_root = Path(tempfile.mkdtemp(prefix="papify_ui_"))
     has_image_slider = hasattr(gr, "ImageSlider")
     initial_token = detect_hf_token(hf_token)
+    preload_enabled = bool(auto_preload) and not bool(os.environ.get("SPACE_ID"))
 
-    def _on_save_hf_token(token_val: str) -> tuple[Any, str, str, Any]:
+    if preload_enabled:
+        if initial_token is not None:
+            cache.start_preload(
+                model_id=model_id,
+                use_t5=default_use_t5,
+                low_vram=default_low_vram,
+                device=device,
+                hf_token=initial_token,
+            )
+        else:
+            cache.set_waiting_token()
+
+    def _status_outputs() -> tuple[Any, Any, Any, Any, Any]:
+        snap = cache.get_status()
+        status_str = str(snap["status"])
+        html_str = render_model_status_html(status_str, str(snap["message"]), snap["elapsed_s"])
+        can_generate = (not preload_enabled) or (status_str in {"ready", "error", "idle"})
+        keep_polling = preload_enabled and (status_str == "loading")
+        return (
+            gr.update(value=html_str, visible=bool(html_str)),
+            gr.update(interactive=can_generate),
+            gr.update(interactive=can_generate),
+            gr.update(interactive=can_generate),
+            gr.Timer(active=keep_polling),
+        )
+
+    def _on_save_hf_token(token_val: str) -> tuple[Any, ...]:
         ok, message = save_hf_token(token_val)
         if ok:
+            if preload_enabled:
+                cache.start_preload(
+                    model_id=model_id,
+                    use_t5=default_use_t5,
+                    low_vram=default_low_vram,
+                    device=device,
+                    hf_token=detect_hf_token(hf_token),
+                )
+            status_html_u, btn1_u, btn2_u, btn3_u, timer_u = _status_outputs()
             return (
                 gr.update(visible=False),
                 "",
                 "",
                 gr.update(value=f"✅ {message}", visible=True),
+                status_html_u,
+                btn1_u,
+                btn2_u,
+                btn3_u,
+                timer_u,
             )
+        status_html_u, btn1_u, btn2_u, btn3_u, timer_u = _status_outputs()
         return (
             gr.update(visible=True),
             "",
             f"⚠️ {message}",
             gr.update(visible=False),
+            status_html_u,
+            btn1_u,
+            btn2_u,
+            btn3_u,
+            timer_u,
         )
 
     theme = gr.themes.Soft(
@@ -725,11 +869,22 @@ def build_app(
                 hf_save_btn = gr.Button("Connect & Save", variant="primary", scale=1)
             hf_status_md = gr.Markdown("")
 
+        initial_snap = cache.get_status()
+        initial_status_html = render_model_status_html(
+            str(initial_snap["status"]),
+            str(initial_snap["message"]),
+            initial_snap["elapsed_s"],
+        )
+        initial_can_generate = (not preload_enabled) or cache.is_ready()
+
         hf_connected_md = gr.Markdown("", visible=False)
-        hf_save_btn.click(
-            fn=_on_save_hf_token,
-            inputs=[hf_token_in],
-            outputs=[hf_setup_group, hf_token_in, hf_status_md, hf_connected_md],
+        model_status_html = gr.HTML(
+            value=initial_status_html,
+            visible=preload_enabled and bool(initial_status_html),
+        )
+        model_status_timer = gr.Timer(
+            value=1.0,
+            active=preload_enabled and str(initial_snap["status"]) == "loading",
         )
 
         latest_compare_state = gr.State(value=None)
@@ -805,7 +960,12 @@ def build_app(
                                 use_t5_in = gr.Checkbox(value=default_use_t5, label="Enable T5-XXL (more VRAM)")
                                 low_vram_in = gr.Checkbox(value=default_low_vram, label="Low VRAM Mode")
 
-                        generate_btn = gr.Button("Generate Pixel Art", variant="primary", size="lg")
+                        generate_btn = gr.Button(
+                            "Generate Pixel Art",
+                            variant="primary",
+                            size="lg",
+                            interactive=initial_can_generate,
+                        )
 
                     with gr.Column(scale=5):
                         output_preview = gr.Image(
@@ -875,7 +1035,12 @@ def build_app(
                         with gr.Row():
                             batch_seed_in = gr.Number(value=23, precision=0, label="Base Seed")
                             batch_seed_mode_in = gr.Radio(choices=["roll", "fixed", "rand"], value="roll", label="Seed Mode")
-                        batch_run_btn = gr.Button("Run Batch & Export ZIP", variant="primary", size="lg")
+                        batch_run_btn = gr.Button(
+                            "Run Batch & Export ZIP",
+                            variant="primary",
+                            size="lg",
+                            interactive=initial_can_generate,
+                        )
                     with gr.Column(scale=5):
                         batch_gallery = gr.Gallery(
                             label="Generated Sprites",
@@ -956,7 +1121,11 @@ def build_app(
                         cmp_colors_in = gr.Slider(minimum=4, maximum=64, value=16, step=1, label="Colors (K)")
                         cmp_palette_in = gr.Dropdown(choices=PALETTE_CHOICES, value="PICO-8", label="Palette")
                         cmp_seed_in = gr.Number(value=23, precision=0, label="Seed")
-                    cmp_run_btn = gr.Button("Generate Comparison", variant="primary")
+                    cmp_run_btn = gr.Button(
+                        "Generate Comparison",
+                        variant="primary",
+                        interactive=initial_can_generate,
+                    )
 
                 compare_mode_in.change(
                     fn=_update_slider,
@@ -1019,6 +1188,31 @@ def build_app(
             ],
         )
 
+        hf_save_btn.click(
+            fn=_on_save_hf_token,
+            inputs=[hf_token_in],
+            outputs=[
+                hf_setup_group,
+                hf_token_in,
+                hf_status_md,
+                hf_connected_md,
+                model_status_html,
+                generate_btn,
+                batch_run_btn,
+                cmp_run_btn,
+                model_status_timer,
+            ],
+        )
+        status_poll_outputs = [
+            model_status_html,
+            generate_btn,
+            batch_run_btn,
+            cmp_run_btn,
+            model_status_timer,
+        ]
+        model_status_timer.tick(fn=_status_outputs, outputs=status_poll_outputs)
+        demo.load(fn=_status_outputs, outputs=status_poll_outputs)
+
     return demo
 
 
@@ -1032,6 +1226,7 @@ def main(argv: Sequence[str] | None = None, *, prevent_thread_lock: bool = False
         default_use_t5=bool(args.use_t5),
         device=args.device,
         hf_token=args.hf_token,
+        auto_preload=not bool(args.no_preload),
     )
     launch_kwargs: dict[str, Any] = {
         "share": bool(args.share),
