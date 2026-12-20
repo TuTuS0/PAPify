@@ -283,19 +283,19 @@ def test_render_model_status_html() -> None:
 
 
 def test_model_selector_helpers() -> None:
-    from papify.core.config import FLUX2_KLEIN_MODEL_ID, SD35_MODEL_ID
+    from papify.core.config import FLUX2_KLEIN_BASE_MODEL_ID, SD35_MODEL_ID
 
-    assert app.resolve_ui_model_id(app.MODEL_LABEL_FLUX2_KLEIN) == FLUX2_KLEIN_MODEL_ID
+    assert app.resolve_ui_model_id(app.MODEL_LABEL_FLUX2_KLEIN) == FLUX2_KLEIN_BASE_MODEL_ID
     assert app.resolve_ui_model_id(app.MODEL_LABEL_SD35) == SD35_MODEL_ID
     assert app.resolve_ui_model_id("sd35") == SD35_MODEL_ID
-    assert app.model_label_for_id(FLUX2_KLEIN_MODEL_ID) == app.MODEL_LABEL_FLUX2_KLEIN
+    assert app.model_label_for_id(FLUX2_KLEIN_BASE_MODEL_ID) == app.MODEL_LABEL_FLUX2_KLEIN
     assert app.model_label_for_id(SD35_MODEL_ID) == app.MODEL_LABEL_SD35
 
-    assert app.model_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN) == (6, 1.0, 1, False)
+    assert app.model_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN) == (28, 4.0, 4, False)
     assert app.model_defaults_for_choice(app.MODEL_LABEL_SD35) == (50, 5.0, 5, True)
 
-    assert app.should_show_hf_banner(FLUX2_KLEIN_MODEL_ID, None) is False
-    assert app.should_show_hf_banner(FLUX2_KLEIN_MODEL_ID, "hf_tok") is False
+    assert app.should_show_hf_banner(FLUX2_KLEIN_BASE_MODEL_ID, None) is False
+    assert app.should_show_hf_banner(FLUX2_KLEIN_BASE_MODEL_ID, "hf_tok") is False
     assert app.should_show_hf_banner(SD35_MODEL_ID, None) is True
     assert app.should_show_hf_banner(SD35_MODEL_ID, "hf_tok") is False
 

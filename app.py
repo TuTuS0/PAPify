@@ -26,7 +26,7 @@ from PIL import Image
 
 from papify.core.config import (
     DEFAULT_MODEL_ID,
-    FLUX2_KLEIN_MODEL_ID,
+    FLUX2_KLEIN_BASE_MODEL_ID,
     GRID_PRESETS,
     SD35_MODEL_ID,
     PAPConfig,
@@ -47,10 +47,10 @@ from papify.palettes.presets import (
 from papify.utils.cache import PipelineCache, release_all_caches
 from papify.utils.io import export_batch_zip, export_pixel_art, save_gif, slugify, upscale_nearest
 
-MODEL_LABEL_FLUX2_KLEIN = "FLUX.2 Klein 4B (Fast • No HF Token)"
+MODEL_LABEL_FLUX2_KLEIN = "FLUX.2 Klein Base 4B (No HF Token • Multi-Step)"
 MODEL_LABEL_SD35 = "SD 3.5 Medium (Paper Default • HF Token)"
 MODEL_LABEL_TO_ID: dict[str, str] = {
-    MODEL_LABEL_FLUX2_KLEIN: FLUX2_KLEIN_MODEL_ID,
+    MODEL_LABEL_FLUX2_KLEIN: FLUX2_KLEIN_BASE_MODEL_ID,
     MODEL_LABEL_SD35: SD35_MODEL_ID,
 }
 MODEL_ID_TO_LABEL: dict[str, str] = {
@@ -983,7 +983,7 @@ def build_app(
             """
             <div class="papify-header">
               <h1>PAPify <span class="papify-badge">V1 • Text-to-Pixel-Art</span></h1>
-              <p>Training-free diffusion for grid- and palette-accurate pixel art • FLUX.2 Klein 4B &amp; SD 3.5 Medium • Free Colab T4 Ready</p>
+              <p>Training-free diffusion for grid- and palette-accurate pixel art • FLUX.2 Klein Base 4B &amp; SD 3.5 Medium • Free Colab T4 Ready</p>
             </div>
             """
         )
@@ -993,7 +993,7 @@ def build_app(
                 choices=model_choices,
                 value=initial_model_label,
                 label="Diffusion Model",
-                info="FLUX.2 Klein 4B is fast and requires no Hugging Face token. Switch to SD 3.5 Medium to reproduce the paper default.",
+                info="FLUX.2 Klein Base 4B runs full multi-step PAPify + CFG with no Hugging Face token. Switch to SD 3.5 Medium to reproduce the paper default.",
             )
 
         with gr.Group(

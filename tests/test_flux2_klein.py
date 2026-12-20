@@ -37,10 +37,11 @@ from papify.utils.vram import DeviceInfo
 
 
 def test_model_registry_and_aliases() -> None:
-    assert DEFAULT_MODEL_ID == FLUX2_KLEIN_MODEL_ID
-    assert resolve_model_id("flux") == FLUX2_KLEIN_MODEL_ID
+    assert DEFAULT_MODEL_ID == FLUX2_KLEIN_BASE_MODEL_ID
+    assert resolve_model_id("flux") == FLUX2_KLEIN_BASE_MODEL_ID
     assert resolve_model_id("flux2-klein-4b") == FLUX2_KLEIN_MODEL_ID
     assert resolve_model_id("flux-base") == FLUX2_KLEIN_BASE_MODEL_ID
+    assert resolve_model_id("flux2-klein-base-4b") == FLUX2_KLEIN_BASE_MODEL_ID
     assert resolve_model_id("sd35") == SD35_MODEL_ID
     assert resolve_model_id("sd3.5") == SD35_MODEL_ID
     assert resolve_model_id("org/custom-repo") == "org/custom-repo"
@@ -53,11 +54,15 @@ def test_model_registry_and_aliases() -> None:
     assert model_requires_hf_token(FLUX2_KLEIN_BASE_MODEL_ID) is False
     assert model_requires_hf_token(SD35_MODEL_ID) is True
 
-    spec_flux = get_model_spec("flux2-klein-4b")
-    assert spec_flux is not None
-    assert (spec_flux.default_steps, spec_flux.default_cfg_scale, spec_flux.default_k_skip) == (6, 1.0, 1)
-    assert spec_flux.supports_t5 is False
-    assert get_model_display_name(FLUX2_KLEIN_MODEL_ID) == "FLUX.2 Klein 4B"
+    spec_base = get_model_spec("flux")
+    assert spec_base is not None
+    assert (spec_base.default_steps, spec_base.default_cfg_scale, spec_base.default_k_skip) == (28, 4.0, 4)
+    assert spec_base.supports_t5 is False
+    assert get_model_display_name(FLUX2_KLEIN_BASE_MODEL_ID) == "FLUX.2 Klein Base 4B"
+
+    spec_distilled = get_model_spec("flux2-klein-4b")
+    assert spec_distilled is not None
+    assert (spec_distilled.default_steps, spec_distilled.default_cfg_scale, spec_distilled.default_k_skip) == (6, 1.0, 1)
 
 
 def test_patchify_pack_and_latent_ids_roundtrip() -> None:
@@ -192,6 +197,23 @@ def test_flux2_denoiser_timestep_distilled_and_split_cfg() -> None:
     assert [c["batch"] for c in tr_batched.calls] == [2]
     assert [c["batch"] for c in tr_split.calls] == [1, 1]
     assert torch.allclose(out_batched, out_split, atol=1e-6)
+
+    # Even at 512x512 (32x32 patchified latents), split_cfg runs cond/uncond sequentially.
+    x_512 = torch.randn((1, 128, 32, 32), dtype=torch.float32)  # (1, 128, 32, 32)
+    tr_split_512 = _RecordingTransformer()
+    d_split_512 = DiffusersFlux2KleinDenoiser(
+        tr_split_512, sampling, pos_emb, txt_ids, neg_emb, txt_ids, cfg_scale=4.0, is_distilled=False, split_cfg=True
+    )
+    _ = d_split_512(x_512, sigma)  # (1, 128, 32, 32)
+    assert [c["batch"] for c in tr_split_512.calls] == [1, 1]
+
+    # Flux2KleinBackbone.make_denoiser auto-enables split_cfg on 15 GiB Tesla T4 even with low_vram=False.
+    t4_dev = DeviceInfo(device="cuda", dtype=torch.float16, vram_gb=15.0, low_vram=False, device_name="Tesla T4")
+    t4_pipe = SimpleNamespace(config=SimpleNamespace(is_distilled=False), transformer=tr_split_512)
+    t4_backbone = Flux2KleinBackbone(pipe=t4_pipe, device_info=t4_dev, model_id=FLUX2_KLEIN_BASE_MODEL_ID)
+    t4_denoiser = t4_backbone.make_denoiser((pos_emb, txt_ids, neg_emb, txt_ids), sampling, 4.0, 28, stage=1)
+    assert isinstance(t4_denoiser, DiffusersFlux2KleinDenoiser)
+    assert t4_denoiser.split_cfg is True
 
 
 def test_flux2_mocked_pipeline_end_to_end() -> None:

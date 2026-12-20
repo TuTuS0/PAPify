@@ -13,7 +13,7 @@ from papify.palettes.presets import RGBColor, resolve_palette
 SD35_MODEL_ID = "stabilityai/stable-diffusion-3.5-medium"
 FLUX2_KLEIN_MODEL_ID = "black-forest-labs/FLUX.2-klein-4B"
 FLUX2_KLEIN_BASE_MODEL_ID = "black-forest-labs/FLUX.2-klein-base-4B"
-DEFAULT_MODEL_ID = FLUX2_KLEIN_MODEL_ID
+DEFAULT_MODEL_ID = FLUX2_KLEIN_BASE_MODEL_ID
 
 
 @dataclass(frozen=True)
@@ -74,11 +74,11 @@ MODEL_SPECS: dict[str, ModelSpec] = {
 }
 
 _MODEL_ALIASES: dict[str, str] = {
-    "flux": FLUX2_KLEIN_MODEL_ID,
-    "flux4b": FLUX2_KLEIN_MODEL_ID,
-    "flux-4b": FLUX2_KLEIN_MODEL_ID,
-    "flux-klein": FLUX2_KLEIN_MODEL_ID,
-    "flux2-klein": FLUX2_KLEIN_MODEL_ID,
+    "flux": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux4b": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux-4b": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux-klein": FLUX2_KLEIN_BASE_MODEL_ID,
+    "flux2-klein": FLUX2_KLEIN_BASE_MODEL_ID,
     "flux2-klein-4b": FLUX2_KLEIN_MODEL_ID,
     "flux-base": FLUX2_KLEIN_BASE_MODEL_ID,
     "flux2-klein-base": FLUX2_KLEIN_BASE_MODEL_ID,

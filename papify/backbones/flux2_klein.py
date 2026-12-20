@@ -16,16 +16,15 @@ from typing import Any
 
 import torch
 
-from papify.core.config import FLUX2_KLEIN_MODEL_ID, SkipLayerConfig
+from papify.core.config import FLUX2_KLEIN_BASE_MODEL_ID, SkipLayerConfig
 from papify.core.sampler import ModelSamplingDiscreteFlow
 from papify.utils.vram import DeviceInfo, detect_device, flush_vram
 
-DEFAULT_FLUX2_KLEIN_MODEL_ID = FLUX2_KLEIN_MODEL_ID
+DEFAULT_FLUX2_KLEIN_MODEL_ID = FLUX2_KLEIN_BASE_MODEL_ID
 DEFAULT_FLUX2_LATENT_CHANNELS = 128
 DEFAULT_FLUX2_BATCH_NORM_EPS = 1e-4
 FLUX2_FULL_GPU_MIN_VRAM_GB = 22.0
 FLUX2_SPLIT_GPU_MIN_VRAM_GB = 12.0
-SPLIT_CFG_MIN_LATENT_PIXELS = 64 * 64
 
 Flux2CondBundle = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
 
@@ -264,9 +263,8 @@ class DiffusersFlux2KleinDenoiser:
             return denoised.to(dtype=x.dtype)  # (B, C, H_p, W_p)
 
         assert self.negative_prompt_embeds is not None and self.negative_text_ids is not None
-        use_split_cfg = self.split_cfg and (x.shape[-2] * x.shape[-1] >= SPLIT_CFG_MIN_LATENT_PIXELS)
 
-        if use_split_cfg:
+        if self.split_cfg:
             vel_pos = self._forward_velocity(x, sigma, self.prompt_embeds, self.text_ids)  # (B, C, H_p, W_p)
             pos_out = self.sampling.calculate_denoised(sigma.float(), vel_pos, x.float())  # (B, C, H_p, W_p)
             vel_neg = self._forward_velocity(
@@ -501,6 +499,10 @@ class Flux2KleinBackbone:
         """Build an x0 denoiser for FLUX.2 Klein (SLG is not used by FLUX.2)."""
         del steps, stage, skip_layer_config
         prompt_embeds, text_ids, neg_embeds, neg_text_ids = cond
+        split_cfg = bool(
+            self.device_info.low_vram
+            or (self.device_info.vram_gb is not None and self.device_info.vram_gb < FLUX2_FULL_GPU_MIN_VRAM_GB)
+        )
         return DiffusersFlux2KleinDenoiser(
             transformer=self.pipe.transformer,
             sampling=sampling,
@@ -510,7 +512,7 @@ class Flux2KleinBackbone:
             negative_text_ids=neg_text_ids,
             cfg_scale=cfg_scale,
             is_distilled=self.is_distilled,
-            split_cfg=bool(self.device_info.low_vram),
+            split_cfg=split_cfg,
         )
 
     def encode_image(self, image: torch.Tensor) -> torch.Tensor:

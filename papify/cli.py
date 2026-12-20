@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--host", type=str, default=os.environ.get("PAPIFY_HOST", "127.0.0.1"), help="Server bind host.")
     ui.add_argument("--port", type=int, default=int(os.environ.get("PAPIFY_PORT", "7860")), help="Server port.")
     ui.add_argument("--device", type=str, default=None, help="Override compute device (cuda, mps, cpu).")
-    ui.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias (e.g. flux2-klein-4b, sd35).")
+    ui.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias (e.g. flux2-klein-base-4b, flux, sd35).")
     ui.add_argument("--hf-token", type=str, default=None, help="Hugging Face token (only needed for gated models like SD 3.5 Medium).")
 
     # Text-to-Pixel-Art generation
@@ -87,9 +87,9 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--negative-prompt", type=str, default="", help="Negative text prompt.")
     gen.add_argument("--seed", type=int, default=23, help="Random seed for reproducibility.")
     gen.add_argument("--random-seed", action="store_true", help="Use a random seed.")
-    gen.add_argument("--steps", type=int, default=None, help="Total diffusion steps (defaults to model preset: 6 for FLUX.2 Klein 4B, 50 for SD 3.5).")
-    gen.add_argument("--cfg", type=float, default=None, help="Classifier-free guidance scale (defaults to model preset: 1.0 for FLUX.2 Klein 4B, 5.0 for SD 3.5).")
-    gen.add_argument("--k-skip", type=int, default=None, help="Apply PAP every k steps in Stage 2 (defaults to model preset: 1 for FLUX.2 Klein 4B, 5 for SD 3.5).")
+    gen.add_argument("--steps", type=int, default=None, help="Total diffusion steps (defaults to model preset: 28 for FLUX.2 Klein Base 4B, 50 for SD 3.5).")
+    gen.add_argument("--cfg", type=float, default=None, help="Classifier-free guidance scale (defaults to model preset: 4.0 for FLUX.2 Klein Base 4B, 5.0 for SD 3.5).")
+    gen.add_argument("--k-skip", type=int, default=None, help="Apply PAP every k steps in Stage 2 (defaults to model preset: 4 for FLUX.2 Klein Base 4B, 5 for SD 3.5).")
     gen.add_argument("--t-start", type=float, default=0.6, help="Stage 2 start sigma in Stage 1 scale (default: 0.6).")
     gen.add_argument("--flow-shift-1", type=float, default=3.0, help="Stage 1 DiscreteFlow shift (default: 3.0).")
     gen.add_argument("--flow-shift-2", type=float, default=None, help="Stage 2 shift (default: 1.5 * pixel_size).")
@@ -105,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
     vram_group.add_argument("--no-lowvram", dest="low_vram", action="store_false", help="Disable low-VRAM mode.")
 
     gen.add_argument("--device", type=str, default=None, help="Override compute device (cuda, mps, cpu).")
-    gen.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias (e.g. flux2-klein-4b, sd35).")
+    gen.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias (e.g. flux2-klein-base-4b, flux, sd35).")
     gen.add_argument("--hf-token", type=str, default=None, help="Hugging Face token (only needed for gated models like SD 3.5 Medium).")
 
     # Palette listing
