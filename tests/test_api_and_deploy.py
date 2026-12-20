@@ -26,7 +26,9 @@ def test_colab_notebook_structure() -> None:
     src = "".join(code_cells[0].get("source", []))
     assert src.strip()
     assert "getpass" not in src
-    assert "app.py" in src and "--share" in src and "--lowvram" in src
+    assert "app.main" in src and "--share" in src and "--lowvram" in src
+    # Guard against Colab swallowing subprocess stdout (hiding the gradio.live link & UI).
+    assert '"app.py"' not in src
 
 
 def test_launcher_scripts_and_line_endings() -> None:
