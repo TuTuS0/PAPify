@@ -2,11 +2,156 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 import torch
 from tqdm import tqdm
+
+SD_REFERENCE_FLOW_SHIFT: float = 3.0
+
+
+def shift_to_mu(shift: float) -> float:
+    """Convert a multiplicative Rectified Flow shift m > 0 to exponential shift mu = ln(m)."""
+    shift_val = float(shift)
+    if shift_val <= 0.0:
+        raise ValueError(f"Flow shift must be positive, got {shift}.")
+    return math.log(shift_val)
+
+
+def mu_to_shift(mu: float) -> float:
+    """Convert an exponential shift parameter mu to its equivalent multiplicative shift m = exp(mu)."""
+    return math.exp(float(mu))
+
+
+def adapt_mu_for_pap(mu_ref: float, shift_factor: float) -> float:
+    """Adapt an exponential shift mu_ref by multiplicative factor k: mu_PAP = mu_ref + ln(k)."""
+    factor_val = float(shift_factor)
+    if factor_val <= 0.0:
+        raise ValueError(f"shift_factor must be positive, got {shift_factor}.")
+    return float(mu_ref) + math.log(factor_val)
+
+
+def adapt_flow_shift(
+    native_shift: float,
+    target_shift: float,
+    reference_shift: float = SD_REFERENCE_FLOW_SHIFT,
+) -> float:
+    """Scale a model's native Stage 1 shift by target_shift / reference_shift to match SD behavior."""
+    native_val = float(native_shift)
+    target_val = float(target_shift)
+    ref_val = float(reference_shift)
+    if native_val <= 0.0 or target_val <= 0.0 or ref_val <= 0.0:
+        raise ValueError(
+            "Flow shifts must be positive, got "
+            f"native_shift={native_shift}, target_shift={target_shift}, reference_shift={reference_shift}."
+        )
+    return native_val * (target_val / ref_val)
+
+
+def warp_sigmas_by_shift(sigmas: torch.Tensor, shift_factor: float) -> torch.Tensor:
+    """Warp a 1D sigma schedule in [0, 1] by relative shift factor k = s2 / s1."""
+    factor_val = float(shift_factor)
+    if factor_val <= 0.0:
+        raise ValueError(f"shift_factor must be positive, got {shift_factor}.")
+    if sigmas.ndim != 1:
+        raise ValueError(f"Expected 1D sigma tensor, got shape {tuple(sigmas.shape)}.")
+    s = sigmas.float()  # (S,)
+    warped = factor_val * s / (1.0 + (factor_val - 1.0) * s)  # (S,)
+    warped = torch.where(s <= 0.0, torch.zeros_like(warped), warped)  # (S,)
+    warped = torch.where(s >= 1.0, torch.ones_like(warped), warped)  # (S,)
+    return warped.to(device=sigmas.device, dtype=sigmas.dtype)  # (S,)
+
+
+def resolve_scheduler_native_shift(
+    scheduler: Any,
+    *,
+    mu_ref: float | None = None,
+    default_shift: float = SD_REFERENCE_FLOW_SHIFT,
+) -> float:
+    """Extract a diffusers flow scheduler's effective Stage 1 multiplicative shift."""
+    cfg = getattr(scheduler, "config", None) if scheduler is not None else None
+    if bool(getattr(cfg, "use_dynamic_shifting", False)):
+        if mu_ref is None:
+            return float(default_shift)
+        time_shift_type = str(getattr(cfg, "time_shift_type", "exponential")).lower()
+        if time_shift_type == "linear":
+            mu_val = float(mu_ref)
+            if mu_val <= 0.0:
+                raise ValueError(f"Linear dynamic shift mu_ref must be positive, got {mu_ref}.")
+            return mu_val
+        return mu_to_shift(mu_ref)
+
+    if cfg is not None:
+        cfg_shift = getattr(cfg, "shift", None)
+        if cfg_shift is not None and float(cfg_shift) > 0.0:
+            return float(cfg_shift)
+
+    if scheduler is not None:
+        sched_shift = getattr(scheduler, "shift", None)
+        if sched_shift is not None and float(sched_shift) > 0.0:
+            return float(sched_shift)
+
+    if mu_ref is not None:
+        return mu_to_shift(mu_ref)
+
+    return float(default_shift)
+
+
+def build_diffusers_flow_sigmas(
+    scheduler: Any,
+    steps: int,
+    effective_shift: float,
+    *,
+    device: torch.device | str = "cpu",
+    unit_linspace: bool = True,
+) -> torch.Tensor:
+    """Build a descending sigma schedule for any flow scheduler at the requested effective_shift."""
+    if steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}.")
+    shift_val = float(effective_shift)
+    if shift_val <= 0.0:
+        raise ValueError(f"effective_shift must be positive, got {effective_shift}.")
+
+    if scheduler is not None and callable(getattr(scheduler, "set_timesteps", None)):
+        sched_cls = type(scheduler)
+        sched_cfg = getattr(scheduler, "config", None)
+        cloned = False
+        if sched_cfg is not None and callable(getattr(sched_cls, "from_config", None)):
+            sched = sched_cls.from_config(sched_cfg)
+            cloned = True
+        else:
+            sched = scheduler
+
+        cfg = getattr(sched, "config", None)
+        use_flow_sigmas = bool(getattr(cfg, "use_flow_sigmas", False))
+        base_sigmas = None if use_flow_sigmas else np.linspace(1.0, 1.0 / float(steps), steps).tolist()
+
+        if bool(getattr(cfg, "use_dynamic_shifting", False)):
+            time_shift_type = str(getattr(cfg, "time_shift_type", "exponential")).lower()
+            mu = shift_val if time_shift_type == "linear" else shift_to_mu(shift_val)
+            sched.set_timesteps(num_inference_steps=steps, device=device, sigmas=base_sigmas, mu=mu)
+            return sched.sigmas.detach().clone().to(device=device, dtype=torch.float32)  # (steps + 1,)
+
+        if callable(getattr(sched, "set_shift", None)):
+            orig_shift = getattr(sched, "_shift", None)
+            try:
+                sched.set_shift(shift_val)
+                sched.set_timesteps(num_inference_steps=steps, device=device, sigmas=base_sigmas)
+                return sched.sigmas.detach().clone().to(device=device, dtype=torch.float32)  # (steps + 1,)
+            finally:
+                if not cloned and orig_shift is not None:
+                    sched.set_shift(orig_shift)
+
+    sampling = ModelSamplingDiscreteFlow(shift=shift_val)
+    if unit_linspace:
+        t = torch.linspace(1.0, 1.0 / float(steps), steps, dtype=torch.float32)  # (steps,)
+        sigs = sampling.sigma(t * 1000.0)  # (steps,)
+        zero = sigs.new_zeros((1,))  # (1,)
+        return torch.cat((sigs, zero), dim=0).to(device=device, dtype=torch.float32)  # (steps + 1,)
+    return build_sigmas(sampling, steps, device=device)  # (steps + 1,)
 
 
 class ModelSamplingDiscreteFlow(torch.nn.Module):

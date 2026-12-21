@@ -11,13 +11,19 @@ group offloading for Qwen3-4B) is isolated here.
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
 
 from papify.core.config import FLUX2_KLEIN_BASE_MODEL_ID, SkipLayerConfig
-from papify.core.sampler import ModelSamplingDiscreteFlow
+from papify.core.sampler import (
+    ModelSamplingDiscreteFlow,
+    adapt_mu_for_pap,
+    build_diffusers_flow_sigmas,
+    resolve_scheduler_native_shift,
+)
 from papify.utils.vram import DeviceInfo, detect_device, flush_vram
 
 DEFAULT_FLUX2_KLEIN_MODEL_ID = FLUX2_KLEIN_BASE_MODEL_ID
@@ -27,6 +33,25 @@ FLUX2_FULL_GPU_MIN_VRAM_GB = 22.0
 FLUX2_SPLIT_GPU_MIN_VRAM_GB = 12.0
 
 Flux2CondBundle = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+
+
+def compute_flux2_empirical_mu(image_seq_len: int, num_steps: int) -> float:
+    """Compute FLUX.2 Klein empirical exponential shift mu matching diffusers."""
+    if image_seq_len <= 0:
+        raise ValueError(f"image_seq_len must be positive, got {image_seq_len}.")
+    if num_steps <= 0:
+        raise ValueError(f"num_steps must be positive, got {num_steps}.")
+    a1, b1 = 8.73809524e-05, 1.89833333
+    a2, b2 = 0.00016927, 0.45666666
+
+    if image_seq_len > 4300:
+        return float(a2 * image_seq_len + b2)
+
+    m_200 = a2 * image_seq_len + b2
+    m_10 = a1 * image_seq_len + b1
+    a = (m_200 - m_10) / 190.0
+    b = m_200 - 200.0 * a
+    return float(a * num_steps + b)
 
 
 def patchify_latents(latents: torch.Tensor) -> torch.Tensor:
@@ -413,12 +438,21 @@ class Flux2KleinBackbone:
                 pipe.to(device_info.device)
 
         flush_vram()
-        return cls(
+        backbone = cls(
             pipe=pipe,
             device_info=device_info,
             model_id=model_id,
             offloaded_text_encoder=offloaded_text_encoder,
         )
+        if backbone.is_distilled:
+            warnings.warn(
+                f"Loaded distilled FLUX.2 Klein checkpoint '{model_id}'. "
+                "PAPify requires a progressive multi-step trajectory (~50 steps with CFG) "
+                f"and works best with the undistilled '{FLUX2_KLEIN_BASE_MODEL_ID}' base checkpoint.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return backbone
 
     @property
     def execution_device(self) -> torch.device:
@@ -437,19 +471,42 @@ class Flux2KleinBackbone:
         channels = int(getattr(tr_cfg, "in_channels", DEFAULT_FLUX2_LATENT_CHANNELS))
         return (batch_size, channels, height // 16, width // 16)
 
+    def compute_mu(
+        self,
+        width: int,
+        height: int,
+        steps: int,
+        *,
+        shift_factor: float = 1.0,
+    ) -> float:
+        """Return FLUX.2 Klein exponential shift mu_ref + ln(shift_factor) for a canvas size."""
+        if width <= 0 or height <= 0 or width % 16 != 0 or height % 16 != 0:
+            raise ValueError(
+                f"Canvas size ({width}, {height}) must be positive and divisible by 16 for FLUX.2 Klein."
+            )
+        image_seq_len = (height // 16) * (width // 16)
+        mu_ref = compute_flux2_empirical_mu(image_seq_len, steps)
+        return adapt_mu_for_pap(mu_ref, shift_factor)
+
+    def native_flow_shift(self, width: int, height: int, steps: int) -> float:
+        """Return FLUX.2 Klein's native Stage 1 multiplicative shift exp(mu_ref)."""
+        mu_ref = self.compute_mu(width, height, steps)
+        return resolve_scheduler_native_shift(getattr(self.pipe, "scheduler", None), mu_ref=mu_ref)
+
     def build_sigmas(
         self,
         sampling: ModelSamplingDiscreteFlow,
         steps: int,
         device: torch.device | str = "cpu",
     ) -> torch.Tensor:
-        """Build FLUX.2 Klein sigma schedule matching diffusers linspace(1.0, 1/steps, steps)."""
-        if steps < 1:
-            raise ValueError(f"steps must be >= 1, got {steps}.")
-        t = torch.linspace(1.0, 1.0 / float(steps), steps, dtype=torch.float32)  # (steps,)
-        sigs = sampling.sigma(t * 1000.0)  # (steps,)
-        zero = sigs.new_zeros((1,))  # (1,)
-        return torch.cat((sigs, zero), dim=0).to(device=device, dtype=torch.float32)  # (steps + 1,)
+        """Build FLUX.2 Klein sigma schedule via FlowMatchEulerDiscreteScheduler when available."""
+        return build_diffusers_flow_sigmas(
+            getattr(self.pipe, "scheduler", None),
+            steps,
+            sampling.shift,
+            device=device,
+            unit_linspace=True,
+        )  # (steps + 1,)
 
     def _vae_dtype(self) -> torch.dtype:
         dtype = getattr(self.pipe.vae, "dtype", None)

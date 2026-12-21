@@ -1,3 +1,16 @@
+---
+title: PAPify
+emoji: 🎨
+colorFrom: indigo
+colorTo: purple
+sdk: gradio
+sdk_version: 5.0.0
+app_file: app.py
+pinned: false
+preload_from_hub:
+  - black-forest-labs/FLUX.2-klein-base-4B
+---
+
 <div align="center">
 
 # PAPify
@@ -38,7 +51,7 @@ Most AI pixel-art tools either blur pixels off-grid (standard T2I models), degra
 - **Exact grid & palette control:** Native `32×32`, `48×48`, `64×64`, and `128×128` grids with **Auto K-means**, **15 built-in palettes** (`GameBoy 4`, `PICO-8`, `Sweetie-16`, `DawnBringer 16`, `Endesga 32/64`, `AAP-64`, `Resurrect 64`, `LEGO`, `Minecraft`, etc.), custom **Hex / `.pal` / `.gpl`**, or unconstrained RGB.
 - **Proven quality:** **93.3%** pairwise aesthetic win rate vs SD 3.5 Medium + direct PAP in generation (**87.0%** vs direct PAP in pixelization).
 - **Triple backbone support (selectable at top of UI):**
-  - **FLUX.2 Klein Base 4B (`black-forest-labs/FLUX.2-klein-base-4B`, default):** Apache 2.0, ungated (**no Hugging Face token required**), undistilled multi-step Rectified Flow (`28` steps, `CFG 4.0`, `k_skip=4`) with T4 FP16, sequential CFG, and leaf-level offloading for Qwen3-4B.
+  - **FLUX.2 Klein Base 4B (`black-forest-labs/FLUX.2-klein-base-4B`, default):** Apache 2.0, ungated (**no Hugging Face token required**), undistilled multi-step Rectified Flow (`50` steps, `CFG 4.0`, `k_skip=5`) with exact exponential dynamic shift $\mu_{\text{PAP}} = \mu_{\text{ref}} + \ln(k)$ matching SD 3.5's ~17-step Stage 2 refinement across resolutions, plus T4 FP16, sequential CFG, and leaf-level offloading for Qwen3-4B.
   - **Lumina-Image 2.0 (`Alpha-VLLM/Lumina-Image-2.0`):** Apache 2.0, ungated (**no Hugging Face token required**), lightweight 2.6B Rectified Flow DiT (`30` steps, `CFG 4.0`, `k_skip=4`, 8× 16-ch VAE, ~10.5 GB) with T4 FP16 clamp hooks and Gemma-2-2B kept in BF16 on CPU.
   - **SD 3.5 Medium (`stabilityai/stable-diffusion-3.5-medium`):** Paper default (`50` steps, `CFG 5.0`, `k_skip=5`, SLG) with FP16 + CPU offloading + T5-XXL disabled by default (**~32.5 s** `64×64`, **6.01 GiB** reserved on a free **Tesla T4**).
 - **Model-agnostic core:** Clean `papify/core/` algorithm decoupled from `Flux2KleinBackbone`, `Lumina2Backbone`, and `SD35Backbone` adapters — plug in another diffusion model in 1 small file.
@@ -171,7 +184,12 @@ PAPify runs a two-stage training-free Rectified Flow schedule:
 
 `papify/core/` contains **only** the PAPify algorithm — **zero** SD 3.5 or `diffusers` code. All model-specific logic lives in `papify/backbones/`.
 
-To adapt PAPify to another latent diffusion model (e.g. **FLUX**, **SDXL**, **Sana**, **AuraFlow**), implement the 6-member [`DiffusionBackbone`](papify/core/backbone.py) protocol in a new file under `papify/backbones/` and pass it to `PAPifyPipeline`:
+To adapt PAPify to another latent diffusion model (e.g. **FLUX**, **SDXL**, **Sana**, **AuraFlow**), implement the 6-member [`DiffusionBackbone`](papify/core/backbone.py) protocol in a new file under `papify/backbones/` and pass it to `PAPifyPipeline`.
+
+For models with a different native flow shift or dynamic shifting (exponential `mu` like FLUX.2 Klein, linear `mu`, or custom static `shift` like Lumina-Image 2.0), optionally implement two hooks so PAPify automatically rescales shifts and matches Stable Diffusion 3.5's exact refinement trajectory without changing `papify/core/`:
+
+- `native_flow_shift(width: int, height: int, steps: int) -> float`: return the model's native Stage 1 multiplicative shift (e.g. `exp(mu_ref)` via `resolve_scheduler_native_shift`).
+- `build_sigmas(sampling, steps, device) -> torch.Tensor`: delegate to `build_diffusers_flow_sigmas(pipe.scheduler, steps, sampling.shift, device=device)`.
 
 ```python
 from papify import DiffusionBackbone, PAPConfig, PAPifyPipeline
@@ -184,13 +202,16 @@ class MyModelBackbone:
     def make_denoiser(self, cond, sampling, cfg_scale, steps, stage, skip_layer_config=None): ...
     def encode_image(self, image): ...
     def decode_latent(self, latent): ...
+    # Optional hooks for universal SD-equivalent flow-shift adaptation:
+    def native_flow_shift(self, width: int, height: int, steps: int) -> float: ...
+    def build_sigmas(self, sampling, steps: int, device="cpu"): ...
 
 pipe = PAPifyPipeline(backbone=MyModelBackbone())
 out = pipe.generate_one("isometric crystal shrine", config=PAPConfig.from_grid_preset(64))
 out.native_image.save("shrine_64x64.png")
 ```
 
-See [papify/backbones/sd35.py](papify/backbones/sd35.py) for the reference SD 3.5 Medium adapter.
+See [papify/backbones/flux2_klein.py](papify/backbones/flux2_klein.py) and [papify/backbones/sd35.py](papify/backbones/sd35.py) for reference adapters.
 
 ---
 

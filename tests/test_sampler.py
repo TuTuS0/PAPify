@@ -8,12 +8,20 @@ import pytest
 import torch
 
 from papify.core.sampler import (
+    SD_REFERENCE_FLOW_SHIFT,
     ModelSamplingDiscreteFlow,
+    adapt_flow_shift,
+    adapt_mu_for_pap,
+    build_diffusers_flow_sigmas,
     build_sigmas,
     build_stage2_sigmas,
     convert_sigma_shift,
+    mu_to_shift,
+    resolve_scheduler_native_shift,
     sample_euler_full_pap,
+    shift_to_mu,
     to_d,
+    warp_sigmas_by_shift,
 )
 
 
@@ -121,3 +129,77 @@ def test_to_d_formula() -> None:
     denoised = torch.tensor([[[[0.2]]]])  # (1, 1, 1, 1)
     d = to_d(x, torch.tensor(0.4), denoised)  # (1, 1, 1, 1)
     assert math.isclose(float(d.item()), 2.0, rel_tol=1e-6)
+
+
+def test_universal_flow_shift_math_helpers() -> None:
+    assert SD_REFERENCE_FLOW_SHIFT == 3.0
+    assert math.isclose(mu_to_shift(shift_to_mu(3.0)), 3.0, rel_tol=1e-6)
+    assert math.isclose(mu_to_shift(shift_to_mu(12.0)), 12.0, rel_tol=1e-6)
+    assert math.isclose(adapt_mu_for_pap(1.5, 4.0), 1.5 + math.log(4.0), rel_tol=1e-6)
+    assert math.isclose(adapt_mu_for_pap(1.5, 2.0), 1.5 + math.log(2.0), rel_tol=1e-6)
+
+    # SD 3.5 stays unchanged; other models scale proportionally by target/reference.
+    assert math.isclose(adapt_flow_shift(3.0, 12.0), 12.0, rel_tol=1e-6)
+    assert math.isclose(adapt_flow_shift(6.0, 12.0), 24.0, rel_tol=1e-6)
+    assert math.isclose(adapt_flow_shift(5.5, 24.0), 44.0, rel_tol=1e-6)
+
+    sigmas = torch.tensor([1.0, 0.6, 0.25, 0.0], dtype=torch.float32)  # (4,)
+    warped = warp_sigmas_by_shift(sigmas, 4.0)  # (4,)
+    assert float(warped[0]) == 1.0
+    assert float(warped[-1]) == 0.0
+    assert math.isclose(float(warped[1]), convert_sigma_shift(0.6, 3.0, 12.0), rel_tol=1e-6)
+    assert math.isclose(float(warped[2]), convert_sigma_shift(0.25, 3.0, 12.0), rel_tol=1e-6)
+
+    with pytest.raises(ValueError):
+        shift_to_mu(0.0)
+    with pytest.raises(ValueError):
+        adapt_mu_for_pap(1.0, -1.0)
+    with pytest.raises(ValueError):
+        adapt_flow_shift(0.0, 12.0)
+    with pytest.raises(ValueError):
+        warp_sigmas_by_shift(sigmas, 0.0)
+    with pytest.raises(ValueError):
+        warp_sigmas_by_shift(torch.zeros((2, 2)), 2.0)
+
+
+def test_resolve_and_build_diffusers_flow_sigmas() -> None:
+    sched_mod = pytest.importorskip("diffusers.schedulers")
+    FlowMatchEulerDiscreteScheduler = sched_mod.FlowMatchEulerDiscreteScheduler
+
+    # 1. Exponential dynamic shifting (FLUX.2 Klein style)
+    exp_sched = FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True, time_shift_type="exponential")
+    mu_ref = 1.702
+    native_exp = resolve_scheduler_native_shift(exp_sched, mu_ref=mu_ref)
+    assert math.isclose(native_exp, math.exp(mu_ref), rel_tol=1e-6)
+
+    eff_shift = adapt_flow_shift(native_exp, 12.0, SD_REFERENCE_FLOW_SHIFT)
+    s_exp = build_diffusers_flow_sigmas(exp_sched, steps=50, effective_shift=eff_shift)  # (51,)
+    expected_m = math.exp(mu_ref + math.log(4.0))
+    t = torch.linspace(1.0, 1.0 / 50.0, 50, dtype=torch.float32)  # (50,)
+    expected = torch.cat([expected_m * t / (1.0 + (expected_m - 1.0) * t), torch.zeros(1)])  # (51,)
+    assert torch.allclose(s_exp, expected, atol=1e-6)
+    assert getattr(exp_sched, "num_inference_steps", None) is None
+
+    # 2. Linear dynamic shifting
+    lin_sched = FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True, time_shift_type="linear")
+    native_lin = resolve_scheduler_native_shift(lin_sched, mu_ref=2.5)
+    assert math.isclose(native_lin, 2.5, rel_tol=1e-6)
+    s_lin = build_diffusers_flow_sigmas(lin_sched, steps=20, effective_shift=10.0)  # (21,)
+    assert s_lin.shape == (21,) and float(s_lin[-1]) == 0.0
+    t20 = torch.linspace(1.0, 1.0 / 20.0, 20, dtype=torch.float32)  # (20,)
+    exp_lin = torch.cat([10.0 / (10.0 + (1.0 / t20 - 1.0)), torch.zeros(1)])  # (21,)
+    assert torch.allclose(s_lin, exp_lin, atol=1e-6)
+
+    # 3. Static shift scheduler (Lumina-Image 2.0 style, shift=6.0)
+    static_sched = FlowMatchEulerDiscreteScheduler(shift=6.0, use_dynamic_shifting=False)
+    assert math.isclose(resolve_scheduler_native_shift(static_sched), 6.0, rel_tol=1e-6)
+    s_static = build_diffusers_flow_sigmas(static_sched, steps=30, effective_shift=24.0)  # (31,)
+    assert s_static.shape == (31,) and float(s_static[-1]) == 0.0
+    assert math.isclose(float(static_sched.shift), 6.0, rel_tol=1e-6)
+    t30 = torch.linspace(1.0, 1.0 / 30.0, 30, dtype=torch.float32)  # (30,)
+    exp_static = torch.cat([24.0 * t30 / (1.0 + 23.0 * t30), torch.zeros(1)])  # (31,)
+    assert torch.allclose(s_static, exp_static, atol=1e-6)
+
+    # 4. Mock fallback without scheduler
+    assert math.isclose(resolve_scheduler_native_shift(None, mu_ref=1.2), math.exp(1.2), rel_tol=1e-6)
+    assert math.isclose(resolve_scheduler_native_shift(None), SD_REFERENCE_FLOW_SHIFT, rel_tol=1e-6)

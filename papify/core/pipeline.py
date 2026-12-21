@@ -27,7 +27,9 @@ from papify.core.config import (
 )
 from papify.core.pap_operator import apply_pap_batch, extract_kmeans_palettes, is_palette_batch
 from papify.core.sampler import (
+    SD_REFERENCE_FLOW_SHIFT,
     ModelSamplingDiscreteFlow,
+    adapt_flow_shift,
     build_sigmas,
     build_stage2_sigmas,
     sample_euler_full_pap,
@@ -106,6 +108,18 @@ class PAPifyPipeline:
                 return torch.autocast("cuda", dtype=dtype)
         return nullcontext()
 
+    def _resolve_backbone_shifts(self, config: PAPConfig) -> tuple[float, float]:
+        """Adapt SD-referenced Stage 1/2 flow shifts to the backbone's native shift scale."""
+        flow_shift_1 = float(config.flow_shift_1)
+        flow_shift_2 = float(config.flow_shift_2)  # type: ignore[arg-type]
+        native_fn = getattr(self.backbone, "native_flow_shift", None)
+        if not callable(native_fn):
+            return flow_shift_1, flow_shift_2
+        native_shift = float(native_fn(int(config.width), int(config.height), config.steps))  # type: ignore[arg-type]
+        effective_shift_1 = adapt_flow_shift(native_shift, flow_shift_1, SD_REFERENCE_FLOW_SHIFT)
+        effective_shift_2 = adapt_flow_shift(native_shift, flow_shift_2, SD_REFERENCE_FLOW_SHIFT)
+        return effective_shift_1, effective_shift_2
+
     def _build_backbone_sigmas(
         self,
         sampling: ModelSamplingDiscreteFlow,
@@ -156,7 +170,8 @@ class PAPifyPipeline:
         if cond is None:
             cond = self.backbone.encode_prompts(prompts, negative_prompt=config.negative_prompt)
 
-        sampling = ModelSamplingDiscreteFlow(shift=config.flow_shift_1).to(device)
+        effective_shift_1, _ = self._resolve_backbone_shifts(config)
+        sampling = ModelSamplingDiscreteFlow(shift=effective_shift_1).to(device)
         sigmas_stage1 = self._build_backbone_sigmas(sampling, config.steps, device=device)  # (steps + 1,)
 
         lat_shape = self.backbone.latent_shape(batch_len, int(config.width), int(config.height))  # type: ignore[arg-type]
@@ -207,7 +222,7 @@ class PAPifyPipeline:
             cond = self.backbone.encode_prompts(prompts, negative_prompt=config.negative_prompt)
 
         pixel_size = int(config.pixel_size)  # type: ignore[arg-type]
-        flow_shift_2 = float(config.flow_shift_2)  # type: ignore[arg-type]
+        _, effective_shift_2 = self._resolve_backbone_shifts(config)
         palette_setting = config.palette
         image_x0 = image_x0.to(device=device, dtype=torch.float32)  # (B, 3, H, W)
 
@@ -238,14 +253,14 @@ class PAPifyPipeline:
             x0_pap = self.backbone.encode_image(image_x0_pap).to(device=device)  # (B, 3, H, W) -> (B, C, H_lat, W_lat)
 
             # 2. Stage 2 shifted sigma schedule (Noise Scale Adaptation, Eq. 10).
-            sampling_stage2 = ModelSamplingDiscreteFlow(shift=flow_shift_2).to(device)
+            sampling_stage2 = ModelSamplingDiscreteFlow(shift=effective_shift_2).to(device)
             sigmas_stage2 = self._build_backbone_sigmas(sampling_stage2, config.steps, device=device)  # (steps + 1,)
             passage_sigmas = build_stage2_sigmas(
                 sigmas_stage2,
                 t_start_ref=config.t_start,
                 t_end_ref=config.t_end,
                 flow_shift_1=config.flow_shift_1,
-                flow_shift_2=flow_shift_2,
+                flow_shift_2=effective_shift_2,
             )  # (S_passage,)
 
             noise_stage2 = self._generate_noise_batch(

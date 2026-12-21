@@ -294,7 +294,7 @@ def test_model_selector_helpers() -> None:
     assert app.model_label_for_id(LUMINA2_MODEL_ID) == app.MODEL_LABEL_LUMINA2
     assert app.model_label_for_id(SD35_MODEL_ID) == app.MODEL_LABEL_SD35
 
-    assert app.model_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN) == (28, 4.0, 4, False)
+    assert app.model_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN) == (50, 4.0, 5, False)
     assert app.model_defaults_for_choice(app.MODEL_LABEL_LUMINA2) == (30, 4.0, 4, False)
     assert app.model_defaults_for_choice(app.MODEL_LABEL_SD35) == (50, 5.0, 5, True)
 
@@ -359,3 +359,52 @@ def test_gradio_blocks_three_tabs_if_installed() -> None:
     assert "Confirm & Load Model" in buttons_by_value
     assert "← Back" in buttons_by_value and buttons_by_value["← Back"]["visible"] is False
     assert "Change Model" in buttons_by_value
+
+
+def test_zerogpu_duration_helpers_and_space_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    assert app.estimate_single_gpu_duration("32×32", 50) == 45
+    assert app.estimate_single_gpu_duration("64×64", 50) == 45
+    assert app.estimate_single_gpu_duration("128×128", 50) == 90
+    assert app.estimate_single_gpu_duration("128×128", 100) == 180
+    assert app.estimate_batch_gpu_duration("cat\n\ndog\n", "64×64") == 90
+    assert app.estimate_batch_gpu_duration("castle\nforest", "128×128") == 180
+    assert app.estimate_batch_gpu_duration("", "64×64") == 45
+
+    captured: dict = {}
+
+    def fake_gpu(duration=None):
+        captured["duration"] = duration
+        return lambda fn: fn
+
+    monkeypatch.setenv("SPACE_ID", "TuTuS0/PAPify")
+    monkeypatch.setenv("PAPIFY_ZEROGPU_SKIP_PRELOAD", "1")
+    monkeypatch.delenv("PAPIFY_HOST", raising=False)
+    monkeypatch.setitem(__import__("sys").modules, "spaces", types.SimpleNamespace(GPU=fake_gpu))
+
+    assert app.parse_app_args([]).host == "0.0.0.0"
+
+    @app.zero_gpu(duration=app._single_gpu_duration)
+    def dummy_gen(*args, **kwargs):
+        return args, kwargs
+
+    assert callable(captured["duration"])
+    assert captured["duration"]("m", "p", "", "128×128", *([None] * 10), 50) == 90
+
+    pytest.importorskip("gradio")
+    demo = app.build_app()
+    config = demo.get_config_file()
+    components = config.get("components", [])
+    picker_groups = [
+        comp
+        for comp in components
+        if comp.get("type") == "group" and "model-picker-view" in (comp.get("props", {}).get("elem_classes") or [])
+    ]
+    workspace_groups = [
+        comp
+        for comp in components
+        if comp.get("type") == "group" and "workspace-view" in (comp.get("props", {}).get("elem_classes") or [])
+    ]
+    assert len(picker_groups) == 1 and picker_groups[0]["props"]["visible"] is False
+    assert len(workspace_groups) == 1 and workspace_groups[0]["props"]["visible"] is True

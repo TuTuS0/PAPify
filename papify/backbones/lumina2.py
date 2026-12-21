@@ -17,7 +17,11 @@ from typing import Any
 import torch
 
 from papify.core.config import LUMINA2_MODEL_ID, SkipLayerConfig
-from papify.core.sampler import ModelSamplingDiscreteFlow
+from papify.core.sampler import (
+    ModelSamplingDiscreteFlow,
+    build_diffusers_flow_sigmas,
+    resolve_scheduler_native_shift,
+)
 from papify.utils.vram import DeviceInfo, detect_device, flush_vram
 
 DEFAULT_LUMINA2_MODEL_ID = LUMINA2_MODEL_ID
@@ -30,6 +34,23 @@ LUMINA2_SPLIT_GPU_MIN_VRAM_GB = 10.0
 FP16_SAFE_LIMIT = 65504.0
 
 Lumina2CondBundle = tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+
+
+def calculate_lumina2_shift(
+    image_seq_len: int,
+    base_seq_len: int = 256,
+    max_seq_len: int = 4096,
+    base_shift: float = 0.5,
+    max_shift: float = 1.15,
+) -> float:
+    """Compute Lumina-Image 2.0 dynamic shift mu matching diffusers.pipelines.lumina2.calculate_shift."""
+    if image_seq_len <= 0:
+        raise ValueError(f"image_seq_len must be positive, got {image_seq_len}.")
+    if max_seq_len == base_seq_len:
+        return float(base_shift)
+    m = (float(max_shift) - float(base_shift)) / (float(max_seq_len) - float(base_seq_len))
+    b = float(base_shift) - m * float(base_seq_len)
+    return float(image_seq_len * m + b)
 
 
 def resolve_lumina2_dtype(device_info: DeviceInfo) -> torch.dtype:
@@ -392,19 +413,37 @@ class Lumina2Backbone:
         channels = int(getattr(tr_cfg, "in_channels", DEFAULT_LUMINA2_LATENT_CHANNELS))
         return (batch_size, channels, height // 8, width // 8)
 
+    def native_flow_shift(self, width: int, height: int, steps: int) -> float:
+        """Return Lumina-Image 2.0's native Stage 1 multiplicative shift from its scheduler."""
+        del steps
+        scheduler = getattr(self.pipe, "scheduler", None)
+        sched_cfg = getattr(scheduler, "config", None) if scheduler is not None else None
+        mu_ref: float | None = None
+        if bool(getattr(sched_cfg, "use_dynamic_shifting", False)):
+            image_seq_len = max(1, (height // 16) * (width // 16))
+            mu_ref = calculate_lumina2_shift(
+                image_seq_len=image_seq_len,
+                base_seq_len=int(getattr(sched_cfg, "base_image_seq_len", 256)),
+                max_seq_len=int(getattr(sched_cfg, "max_image_seq_len", 4096)),
+                base_shift=float(getattr(sched_cfg, "base_shift", 0.5)),
+                max_shift=float(getattr(sched_cfg, "max_shift", 1.15)),
+            )
+        return resolve_scheduler_native_shift(scheduler, mu_ref=mu_ref)
+
     def build_sigmas(
         self,
         sampling: ModelSamplingDiscreteFlow,
         steps: int,
         device: torch.device | str = "cpu",
     ) -> torch.Tensor:
-        """Build Lumina-Image 2.0 sigma schedule matching diffusers linspace(1.0, 1/steps, steps)."""
-        if steps < 1:
-            raise ValueError(f"steps must be >= 1, got {steps}.")
-        t = torch.linspace(1.0, 1.0 / float(steps), steps, dtype=torch.float32)  # (steps,)
-        sigs = sampling.sigma(t * 1000.0)  # (steps,)
-        zero = sigs.new_zeros((1,))  # (1,)
-        return torch.cat((sigs, zero), dim=0).to(device=device, dtype=torch.float32)  # (steps + 1,)
+        """Build Lumina-Image 2.0 sigma schedule via FlowMatchEulerDiscreteScheduler when available."""
+        return build_diffusers_flow_sigmas(
+            getattr(self.pipe, "scheduler", None),
+            steps,
+            sampling.shift,
+            device=device,
+            unit_linspace=True,
+        )  # (steps + 1,)
 
     def _vae_scale_and_shift(self) -> tuple[float, float]:
         vae_cfg = getattr(self.pipe.vae, "config", None)

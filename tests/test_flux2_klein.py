@@ -12,6 +12,7 @@ from papify import DiffusionBackbone
 from papify.backbones.flux2_klein import (
     DiffusersFlux2KleinDenoiser,
     Flux2KleinBackbone,
+    compute_flux2_empirical_mu,
     pack_latents,
     patchify_latents,
     prepare_latent_ids,
@@ -56,7 +57,7 @@ def test_model_registry_and_aliases() -> None:
 
     spec_base = get_model_spec("flux")
     assert spec_base is not None
-    assert (spec_base.default_steps, spec_base.default_cfg_scale, spec_base.default_k_skip) == (28, 4.0, 4)
+    assert (spec_base.default_steps, spec_base.default_cfg_scale, spec_base.default_k_skip) == (50, 4.0, 5)
     assert spec_base.supports_t5 is False
     assert get_model_display_name(FLUX2_KLEIN_BASE_MODEL_ID) == "FLUX.2 Klein Base 4B"
 
@@ -480,3 +481,93 @@ def test_qwen3_leaf_offloading_avoids_monolithic_group() -> None:
 
     out = model(input_ids=torch.tensor([[1, 2, 3]]), output_hidden_states=True, use_cache=False)
     assert len(out.hidden_states) == 5
+
+
+def test_flux2_empirical_mu_and_exponential_shift_adaptation() -> None:
+    diffusers_flux = pytest.importorskip("diffusers.pipelines.flux2.pipeline_flux2_klein")
+    sched_mod = pytest.importorskip("diffusers.schedulers")
+
+    for res in (384, 512, 1024):
+        seq = (res // 16) ** 2
+        for steps in (28, 50):
+            expected_mu = diffusers_flux.compute_empirical_mu(seq, steps)
+            assert math.isclose(compute_flux2_empirical_mu(seq, steps), expected_mu, rel_tol=1e-7)
+
+    with pytest.raises(ValueError):
+        compute_flux2_empirical_mu(0, 50)
+    with pytest.raises(ValueError):
+        compute_flux2_empirical_mu(1024, 0)
+
+    # Real FlowMatchEulerDiscreteScheduler in exponential dynamic shifting mode.
+    scheduler = sched_mod.FlowMatchEulerDiscreteScheduler(
+        use_dynamic_shifting=True,
+        time_shift_type="exponential",
+    )
+    pipe = SimpleNamespace(
+        config=SimpleNamespace(is_distilled=False),
+        scheduler=scheduler,
+        transformer=SimpleNamespace(config=SimpleNamespace(in_channels=128)),
+    )
+    dev = DeviceInfo(device="cpu", dtype=torch.float32, vram_gb=None, low_vram=False, device_name="CPU")
+    backbone = Flux2KleinBackbone(pipe=pipe, device_info=dev, model_id=FLUX2_KLEIN_BASE_MODEL_ID)
+    papify_pipe = PAPifyPipeline(backbone=backbone)
+
+    for res, pixel_size, k_expected in ((384, 8, 4.0), (512, 8, 4.0), (1024, 8, 4.0), (512, 16, 8.0)):
+        cfg = PAPConfig(grid_size=res // pixel_size, pixel_size=pixel_size, steps=50, cfg_scale=4.0, k_skip=5)
+        mu_ref = backbone.compute_mu(res, res, 50)
+        mu_pap = backbone.compute_mu(res, res, 50, shift_factor=k_expected)
+        assert math.isclose(mu_pap, mu_ref + math.log(k_expected), rel_tol=1e-7)
+
+        s1, s2 = papify_pipe._resolve_backbone_shifts(cfg)
+        assert math.isclose(s1, math.exp(mu_ref), rel_tol=1e-6)
+        assert math.isclose(s2, math.exp(mu_pap), rel_tol=1e-6)
+
+        sigmas_stage2 = backbone.build_sigmas(ModelSamplingDiscreteFlow(shift=s2), steps=50)  # (51,)
+        passage = build_stage2_sigmas(
+            sigmas_stage2,
+            t_start_ref=cfg.t_start,
+            t_end_ref=cfg.t_end,
+            flow_shift_1=cfg.flow_shift_1,
+            flow_shift_2=s2,
+        )  # (18,)
+        assert passage.numel() == 18  # 17 Stage 2 denoising steps across all resolutions
+        assert float(passage[-1]) == 0.0
+        assert math.isclose(float(passage[0]), math.exp(mu_pap) * (1.0 / 3.0) / (1.0 + (math.exp(mu_pap) - 1.0) * (1.0 / 3.0)), rel_tol=0.02)
+
+
+def test_flux2_distilled_checkpoint_emits_warning(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    class _FakeMod:
+        def to(self, device):
+            del device
+            return self
+
+    class _FakeDistilledPipe:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(is_distilled=True)
+            self.text_encoder = _FakeMod()
+            self.transformer = _FakeMod()
+            self.vae = _FakeMod()
+
+        @classmethod
+        def from_pretrained(cls, model_id, **kwargs):
+            del model_id, kwargs
+            return cls()
+
+    fake_diffusers = types.SimpleNamespace(
+        AutoencoderKLFlux2=_FakeMod,
+        Flux2KleinPipeline=_FakeDistilledPipe,
+        Flux2Transformer2DModel=_FakeMod,
+    )
+    monkeypatch.setitem(sys.modules, "diffusers", fake_diffusers)
+
+    import papify.backbones.flux2_klein as flux_mod
+
+    cpu_dev = DeviceInfo(device="cpu", dtype=torch.float32, vram_gb=None, low_vram=False, device_name="CPU")
+    monkeypatch.setattr(flux_mod, "detect_device", lambda preferred=None, low_vram=None: cpu_dev)
+    monkeypatch.setattr(flux_mod, "flush_vram", lambda: None)
+
+    with pytest.warns(UserWarning, match="distilled"):
+        Flux2KleinBackbone.from_pretrained(FLUX2_KLEIN_MODEL_ID)

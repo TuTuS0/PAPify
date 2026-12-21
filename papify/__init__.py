@@ -34,15 +34,29 @@ if TYPE_CHECKING:
     from papify.backbones.sd35 import SD35Backbone
     from papify.core.pap_operator import extract_kmeans_palettes, pap_project_pil, pap_project_tensor
     from papify.core.pipeline import PAPifyPipeline
+    from papify.core.sampler import (
+        SD_REFERENCE_FLOW_SHIFT,
+        adapt_flow_shift,
+        adapt_mu_for_pap,
+        mu_to_shift,
+        shift_to_mu,
+        warp_sigmas_by_shift,
+    )
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "Flux2KleinBackbone": ("papify.backbones.flux2_klein", "Flux2KleinBackbone"),
     "Lumina2Backbone": ("papify.backbones.lumina2", "Lumina2Backbone"),
     "PAPifyPipeline": ("papify.core.pipeline", "PAPifyPipeline"),
     "SD35Backbone": ("papify.backbones.sd35", "SD35Backbone"),
+    "SD_REFERENCE_FLOW_SHIFT": ("papify.core.sampler", "SD_REFERENCE_FLOW_SHIFT"),
+    "adapt_flow_shift": ("papify.core.sampler", "adapt_flow_shift"),
+    "adapt_mu_for_pap": ("papify.core.sampler", "adapt_mu_for_pap"),
     "extract_kmeans_palettes": ("papify.core.pap_operator", "extract_kmeans_palettes"),
+    "mu_to_shift": ("papify.core.sampler", "mu_to_shift"),
     "pap_project_pil": ("papify.core.pap_operator", "pap_project_pil"),
     "pap_project_tensor": ("papify.core.pap_operator", "pap_project_tensor"),
+    "shift_to_mu": ("papify.core.sampler", "shift_to_mu"),
+    "warp_sigmas_by_shift": ("papify.core.sampler", "warp_sigmas_by_shift"),
 }
 
 
@@ -73,7 +87,10 @@ __all__ = [
     "PAPifyPipeline",
     "SD35Backbone",
     "SD35_MODEL_ID",
+    "SD_REFERENCE_FLOW_SHIFT",
     "SkipLayerConfig",
+    "adapt_flow_shift",
+    "adapt_mu_for_pap",
     "extract_kmeans_palettes",
     "get_model_display_name",
     "get_model_spec",
@@ -81,8 +98,11 @@ __all__ = [
     "infer_backbone_type",
     "list_palettes",
     "model_requires_hf_token",
+    "mu_to_shift",
     "pap_project_pil",
     "pap_project_tensor",
     "resolve_model_id",
     "resolve_palette",
+    "shift_to_mu",
+    "warp_sigmas_by_shift",
 ]

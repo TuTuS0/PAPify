@@ -347,7 +347,49 @@ def should_open_browser(share: bool, no_browser: bool, host: str) -> bool:
     return True
 
 
-def zero_gpu(duration: int = 120) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def estimate_single_gpu_duration(grid_label: str, steps: int = 50) -> int:
+    """Estimate ZeroGPU duration (seconds) for a single generation based on grid and step count."""
+    try:
+        grid_size = parse_grid_choice(grid_label)
+    except ValueError:
+        grid_size = 64
+    base = 90 if grid_size >= 128 else 45
+    step_count = max(1, int(steps))
+    if step_count > 50:
+        base = int(round(base * (step_count / 50.0)))
+    return max(30, min(180, base))
+
+
+def estimate_batch_gpu_duration(raw_prompts: str, grid_label: str) -> int:
+    """Estimate ZeroGPU duration (seconds) for a batch prompt run."""
+    count = len([line for line in (raw_prompts or "").splitlines() if line.strip()])
+    count = max(1, count)
+    per_item = estimate_single_gpu_duration(grid_label, steps=50)
+    return max(45, min(300, count * per_item))
+
+
+def _single_gpu_duration(*args: Any, **kwargs: Any) -> int:
+    grid_label = str(kwargs.get("grid_label", args[3] if len(args) > 3 else "64×64"))
+    steps_raw = kwargs.get("steps", args[14] if len(args) > 14 else 50)
+    try:
+        steps = int(steps_raw)
+    except (TypeError, ValueError):
+        steps = 50
+    return estimate_single_gpu_duration(grid_label, steps=steps)
+
+
+def _batch_gpu_duration(*args: Any, **kwargs: Any) -> int:
+    raw_prompts = str(kwargs.get("raw_prompts", args[1] if len(args) > 1 else ""))
+    grid_label = str(kwargs.get("grid_label", args[3] if len(args) > 3 else "64×64"))
+    return estimate_batch_gpu_duration(raw_prompts, grid_label)
+
+
+def _compare_gpu_duration(*args: Any, **kwargs: Any) -> int:
+    grid_label = str(kwargs.get("grid_label", args[2] if len(args) > 2 else "64×64"))
+    return estimate_single_gpu_duration(grid_label, steps=50)
+
+
+def zero_gpu(duration: int | Callable[..., int] = 120) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Conditionally wrap a function with Hugging Face Spaces @spaces.GPU."""
 
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -547,7 +589,8 @@ def parse_app_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     vram_group.add_argument("--lowvram", dest="low_vram", action="store_true", default=None, help="Force low-VRAM mode.")
     vram_group.add_argument("--no-lowvram", dest="low_vram", action="store_false", help="Disable low-VRAM mode.")
     parser.add_argument("--use-t5", action="store_true", help="Enable T5-XXL encoder by default (higher VRAM).")
-    parser.add_argument("--host", type=str, default=os.environ.get("PAPIFY_HOST", "127.0.0.1"), help="Server bind host.")
+    default_host = "0.0.0.0" if os.environ.get("SPACE_ID") else "127.0.0.1"
+    parser.add_argument("--host", type=str, default=os.environ.get("PAPIFY_HOST", default_host), help="Server bind host.")
     parser.add_argument("--port", type=int, default=int(os.environ.get("PAPIFY_PORT", "7860")), help="Server port.")
     parser.add_argument("--device", type=str, default=None, help="Override compute device (cuda, mps, cpu).")
     parser.add_argument("--model-id", type=str, default=DEFAULT_MODEL_ID, help="Hugging Face model repository ID or alias.")
@@ -598,13 +641,23 @@ def build_app(
         initial_model_label
     )
 
-    preload_enabled = bool(auto_preload) and not bool(os.environ.get("SPACE_ID"))
+    is_space = bool(os.environ.get("SPACE_ID"))
+    preload_enabled = bool(auto_preload) and not is_space
     if preload_enabled:
         release_all_caches()
     cache = PipelineCache()
     export_root = Path(tempfile.mkdtemp(prefix="papify_ui_"))
     has_image_slider = hasattr(gr, "ImageSlider")
     initial_token = detect_hf_token(hf_token)
+
+    if is_space and os.environ.get("PAPIFY_ZEROGPU_SKIP_PRELOAD") != "1":
+        cache.get(
+            model_id=initial_model_id,
+            use_t5=False,
+            low_vram=False,
+            device=device,
+            hf_token=initial_token,
+        )
 
     def _status_outputs() -> tuple[Any, Any, Any, Any, Any]:
         snap = cache.get_status()
@@ -774,7 +827,7 @@ def build_app(
             swatch,
         )
 
-    @zero_gpu(duration=180)
+    @zero_gpu(duration=_single_gpu_duration)
     def _run_single_generation(
         model_choice: str,
         prompt: str,
@@ -851,14 +904,15 @@ def build_app(
             raise gr.Error(str(exc)) from exc
 
         elapsed = time.perf_counter() - t0
+        req_dir = Path(tempfile.mkdtemp(prefix="req_", dir=export_root))
         stem = f"{slugify(prompt, max_len=36)}_s{result.seed}_{result.grid_size[0]}x{result.grid_size[1]}"
-        native_path, hd_path = export_pixel_art(result.native_image, export_root, stem, upscale_factor=upscale_factor)
+        native_path, hd_path = export_pixel_art(result.native_image, req_dir, stem, upscale_factor=upscale_factor)
         hd_preview = upscale_nearest(result.native_image, scale=upscale_factor)
         swatch = render_palette_swatch(result.palette, width=320, height=40) if result.palette else None
 
         gif_path: str | None = None
         if record_gif and result.gif_pred:
-            gif_path = str(save_gif(result.gif_pred, export_root / f"{stem}_progress.gif"))
+            gif_path = str(save_gif(result.gif_pred, req_dir / f"{stem}_progress.gif"))
 
         meta_md = _format_metadata(
             prompt=prompt,
@@ -891,7 +945,7 @@ def build_app(
             (result.x0, result.image) if has_image_slider else None,
         )
 
-    @zero_gpu(duration=300)
+    @zero_gpu(duration=_batch_gpu_duration)
     def _run_batch(
         model_choice: str,
         raw_prompts: str,
@@ -970,7 +1024,8 @@ def build_app(
         except Exception as exc:
             raise gr.Error(str(exc)) from exc
 
-        zip_path = export_batch_zip(zip_entries, export_root / f"papify_batch_{int(time.time())}.zip")
+        req_dir = Path(tempfile.mkdtemp(prefix="req_", dir=export_root))
+        zip_path = export_batch_zip(zip_entries, req_dir / f"papify_batch_{int(time.time())}.zip")
         elapsed = time.perf_counter() - t0
         model_name = get_model_display_name(selected_model_id)
         status = (
@@ -985,7 +1040,7 @@ def build_app(
             return None
         return (before, after)
 
-    @zero_gpu(duration=180)
+    @zero_gpu(duration=_compare_gpu_duration)
     def _run_compare(
         model_choice: str,
         prompt: str,
@@ -1060,11 +1115,11 @@ def build_app(
             """
         )
 
-        active_model_state = gr.State(value=None)
+        active_model_state = gr.State(value=initial_model_id if is_space else None)
         latest_compare_state = gr.State(value=None)
         model_status_timer = gr.Timer(value=1.0, active=False)
 
-        with gr.Group(visible=True, elem_classes=["model-picker-view"]) as model_picker_view:
+        with gr.Group(visible=not is_space, elem_classes=["model-picker-view"]) as model_picker_view:
             gr.Markdown(
                 "### Choose Your Diffusion Model\n"
                 "Select a model to load before entering the workspace. "
@@ -1090,7 +1145,7 @@ def build_app(
 
         initial_can_generate = not preload_enabled
 
-        with gr.Group(visible=False, elem_classes=["workspace-view"]) as workspace_view:
+        with gr.Group(visible=is_space, elem_classes=["workspace-view"]) as workspace_view:
             with gr.Row(elem_classes=["active-model-bar"]):
                 active_model_md = gr.Markdown(format_active_model_md(initial_model_id), scale=4)
                 change_model_btn = gr.Button("Change Model", variant="secondary", scale=0)

@@ -3,6 +3,16 @@
 Implement this protocol (~5 methods + execution_device) to plug any latent
 Rectified Flow / diffusion model into `PAPifyPipeline` without modifying
 `papify/core/`.
+
+Optional hooks (not required by the runtime protocol):
+- ``native_flow_shift(width: int, height: int, steps: int) -> float``:
+  Return the model's native Stage 1 multiplicative flow shift (e.g. ``exp(mu_ref)``
+  for exponential dynamic shifting such as FLUX.2 Klein, or ``scheduler.config.shift``
+  for static shifting). When omitted, PAPify uses ``config.flow_shift_1`` directly
+  (SD 3.5 default).
+- ``build_sigmas(sampling: ModelSamplingDiscreteFlow, steps: int, device=...) -> torch.Tensor``:
+  Return a descending 1D sigma schedule of shape ``(steps + 1,)`` ending in ``0.0``
+  matching the backbone's scheduler (e.g. via ``build_diffusers_flow_sigmas``).
 """
 
 from __future__ import annotations

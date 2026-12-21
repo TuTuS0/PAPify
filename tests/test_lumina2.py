@@ -16,6 +16,7 @@ from papify.backbones.lumina2 import (
     DiffusersLumina2Denoiser,
     Lumina2Backbone,
     _attach_fp16_clamp_hooks,
+    calculate_lumina2_shift,
     resolve_lumina2_dtype,
 )
 from papify.core.config import (
@@ -373,3 +374,43 @@ def test_lumina2_t4_loading_and_pipeline_dispatch(monkeypatch: pytest.MonkeyPatc
     )
     PAPifyPipeline.from_pretrained("lumina2")
     assert routed == [f"lumina2:{LUMINA2_MODEL_ID}"]
+
+
+def test_lumina2_native_flow_shift_adaptation() -> None:
+    diffusers_lum = pytest.importorskip("diffusers.pipelines.lumina2.pipeline_lumina2")
+    sched_mod = pytest.importorskip("diffusers.schedulers")
+
+    for seq in (256, 576, 1024, 4096):
+        assert math.isclose(
+            calculate_lumina2_shift(seq),
+            diffusers_lum.calculate_shift(seq),
+            rel_tol=1e-7,
+        )
+
+    dev = DeviceInfo(device="cpu", dtype=torch.float32, vram_gb=None, low_vram=False, device_name="CPU")
+
+    # 1. Static shift scheduler (shift=6.0 -> Stage 2 p=8 scales to 24.0)
+    static_sched = sched_mod.FlowMatchEulerDiscreteScheduler(shift=6.0, use_dynamic_shifting=False)
+    b_static = Lumina2Backbone(pipe=SimpleNamespace(scheduler=static_sched), device_info=dev)
+    p_static = PAPifyPipeline(backbone=b_static)
+    cfg = PAPConfig.from_grid_preset(64, steps=50, cfg_scale=4.0, k_skip=5)
+    assert math.isclose(b_static.native_flow_shift(512, 512, 50), 6.0, rel_tol=1e-6)
+    s1, s2 = p_static._resolve_backbone_shifts(cfg)
+    assert (round(s1, 6), round(s2, 6)) == (6.0, 24.0)
+
+    # 2. Dynamic shifting scheduler
+    dyn_sched = sched_mod.FlowMatchEulerDiscreteScheduler(
+        use_dynamic_shifting=True,
+        time_shift_type="exponential",
+        base_image_seq_len=256,
+        max_image_seq_len=4096,
+        base_shift=0.5,
+        max_shift=1.15,
+    )
+    b_dyn = Lumina2Backbone(pipe=SimpleNamespace(scheduler=dyn_sched), device_info=dev)
+    expected_mu = calculate_lumina2_shift((512 // 16) * (512 // 16))
+    assert math.isclose(b_dyn.native_flow_shift(512, 512, 50), math.exp(expected_mu), rel_tol=1e-6)
+
+    # 3. Mock fallback without scheduler returns SD reference shift 3.0
+    b_mock = Lumina2Backbone(pipe=SimpleNamespace(), device_info=dev)
+    assert math.isclose(b_mock.native_flow_shift(512, 512, 50), 3.0, rel_tol=1e-6)
