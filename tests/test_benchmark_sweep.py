@@ -8,17 +8,29 @@ from pathlib import Path
 
 import pytest
 import torch
+from PIL import Image
 
 from scripts import benchmark_flux2_colab as bench
 
 
 def test_default_sweep_defaults() -> None:
     assert bench.DEFAULT_GRIDS == (64, 48, 128)
+    assert bench.DEFAULT_SEED == 23
     assert len(bench.DEFAULT_PROMPTS) == 5
-    assert len(bench.DEFAULT_SWEEP_CONFIGS) == 10
-    assert len(bench.FULL_GRID_SWEEP) == 16
+    assert all(isinstance(p, str) for p in bench.DEFAULT_PROMPTS)
+    assert bench.DEFAULT_FLOW_SHIFTS_2 == (6.0, 9.0, 12.0, 15.0)
+    assert bench.DEFAULT_T_STARTS == (0.50, 0.60, 0.70)
+    assert bench.DEFAULT_K_SKIPS == (3, 5, 6)
+    assert len(bench.DEFAULT_SWEEP_CONFIGS) == 36
     assert len({p.tag for p in bench.DEFAULT_SWEEP_CONFIGS}) == len(bench.DEFAULT_SWEEP_CONFIGS)
-    assert len({p.tag for p in bench.FULL_GRID_SWEEP}) == len(bench.FULL_GRID_SWEEP)
+    # Row ordering keeps flow_shift_2 contiguous per (k_skip, t_start).
+    assert [p.flow_shift_2 for p in bench.DEFAULT_SWEEP_CONFIGS[:4]] == [6.0, 9.0, 12.0, 15.0]
+    assert {(p.k_skip, p.t_start) for p in bench.DEFAULT_SWEEP_CONFIGS[:4]} == {(3, 0.50)}
+
+    custom = bench.build_sweep_points((6.0, 12.0), (0.5, 0.6), (3, 4, 5))
+    assert len(custom) == 12
+    with pytest.raises(ValueError):
+        bench.build_sweep_points((), (0.6,), (5,))
 
 
 def test_run_sweep_reuses_stage1_and_writes_zip(tmp_path: Path) -> None:
@@ -64,10 +76,10 @@ def test_run_sweep_reuses_stage1_and_writes_zip(tmp_path: Path) -> None:
                 "image_x_end_pap": (image_x0 * 0.5).clamp(0.0, 1.0),  # (1, 3, H, W)
             }
 
-    prompts = [("pixel slime", 11), ("pixel castle", 22)]
+    prompts = [("pixel slime", 23), ("pixel castle", 23)]
     sweep = (
         bench.SweepPoint(flow_shift_2=6.0, t_start=0.60, k_skip=5),
-        bench.SweepPoint(flow_shift_2=12.0, t_start=0.50, k_skip=3),
+        bench.SweepPoint(flow_shift_2=12.0, t_start=0.50, k_skip=6),
     )
     out_dir = tmp_path / "out"
     zip_path = tmp_path / "sweep.zip"
@@ -102,16 +114,28 @@ def test_run_sweep_reuses_stage1_and_writes_zip(tmp_path: Path) -> None:
     assert any(n.endswith("/x0_direct_pap.png") for n in names)
     assert any(n.endswith("/contact_sheet.png") for n in names)
     assert sum(1 for n in names if "/native/" in n and n.endswith(".png")) == 12
-    assert sum(1 for n in names if "/hd/" in n and n.endswith(".png")) == 12
+    assert not any("/hd/" in n for n in names)
+    assert all("hd_path" not in run for run in manifest["runs"])
+
+    # Verify x0_direct_pap.png is stored at exact native grid size.
+    for grid_size in (64, 48, 128):
+        pap_files = list((out_dir / f"{grid_size}x{grid_size}").rglob("x0_direct_pap.png"))
+        assert pap_files
+        for pap_file in pap_files:
+            with Image.open(pap_file) as img:
+                assert img.size == (grid_size, grid_size)
 
 
 def test_parse_args_defaults() -> None:
     args = bench.parse_args([])
     assert args.grids == [64, 48, 128]
+    assert args.seed == 23
     assert args.num_images == 5
     assert args.steps == 50
     assert args.cfg == 4.0
-    assert args.full_grid is False
+    assert args.flow_shifts_2 == [6.0, 9.0, 12.0, 15.0]
+    assert args.t_starts == [0.50, 0.60, 0.70]
+    assert args.k_skips == [3, 5, 6]
     assert args.lowvram is False
     assert args.no_download is False
     with pytest.raises(SystemExit):

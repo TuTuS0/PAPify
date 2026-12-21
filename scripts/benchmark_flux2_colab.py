@@ -6,9 +6,9 @@ running `encode_prompts` and `run_stage1` **exactly once** per (grid, prompt),
 then sweeps `run_stage2` across curated `(flow_shift_2, t_start, k_skip)`
 combinations while keeping `image_x0`, conditioning, and seed strictly fixed.
 
-Saves per-image native PNGs, nearest-neighbor HD PNGs, `x0_stage1.png`,
-`x0_direct_pap.png`, an auto-labeled `contact_sheet.png`, `manifest.json`, and
-`summary.csv`, then zips everything and triggers Colab download automatically.
+Saves per-image native pixel-art PNGs, `x0_stage1.png`, native `x0_direct_pap.png`,
+an auto-labeled `contact_sheet.png`, `manifest.json`, and `summary.csv`, then zips
+everything and triggers Colab download automatically.
 """
 
 from __future__ import annotations
@@ -35,15 +35,21 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from papify.core.config import FLUX2_KLEIN_BASE_MODEL_ID, GRID_PRESETS, PAPConfig  # noqa: E402
-from papify.utils.io import slugify, tensor_to_pil, to_native_pixel_art, upscale_nearest  # noqa: E402
+from papify.utils.io import slugify, tensor_to_pil, to_native_pixel_art  # noqa: E402
 
 DEFAULT_GRIDS: tuple[int, ...] = (64, 48, 128)
-DEFAULT_PROMPTS: tuple[tuple[str, int], ...] = (
-    ("a cute red panda wizard holding a glowing wooden staff, pixel art", 23),
-    ("a glowing purple cyberpunk city street at night with rain reflections", 42),
-    ("cozy isometric medieval tavern interior with warm fireplace and barrels", 77),
-    ("tiny armored dungeon knight sprite facing forward on dark stone floor", 101),
-    ("retro sci-fi spaceship flying over an alien orange desert canyon", 256),
+DEFAULT_SEED: int = 23
+DEFAULT_PROMPTS: tuple[str, ...] = (
+    # Simple isolated object / icon
+    "a red potion bottle with a cork stopper on a plain dark background",
+    # Character sprite (simple scene)
+    "a cute red panda wizard holding a wooden staff in a grassy clearing",
+    # Natural landscape
+    "a serene mountain lake at sunset with pine trees and golden clouds",
+    # Cozy architecture (medium complexity)
+    "a cozy wooden cottage with a glowing chimney in a snowy meadow",
+    # Detailed urban scene (high complexity)
+    "a vibrant cyberpunk alley at night with neon signs and wet street reflections",
 )
 
 
@@ -70,30 +76,34 @@ class SweepPoint:
         return f"fs2={self.flow_shift_2:g} (dmu={dmu:+.2f})\nt_start={self.t_start:.2f} | k={self.k_skip}"
 
 
-DEFAULT_SWEEP_CONFIGS: tuple[SweepPoint, ...] = (
-    # Axis 1: flow_shift_2 sweep (fixed t_start=0.60, k_skip=5)
-    SweepPoint(flow_shift_2=6.0, t_start=0.60, k_skip=5),
-    SweepPoint(flow_shift_2=9.0, t_start=0.60, k_skip=5),
-    SweepPoint(flow_shift_2=12.0, t_start=0.60, k_skip=5),
-    SweepPoint(flow_shift_2=15.0, t_start=0.60, k_skip=5),
-    # Axis 2: t_start sweep
-    SweepPoint(flow_shift_2=9.0, t_start=0.50, k_skip=5),
-    SweepPoint(flow_shift_2=12.0, t_start=0.50, k_skip=5),
-    SweepPoint(flow_shift_2=12.0, t_start=0.55, k_skip=5),
-    # Axis 3: k_skip sweep (more frequent PAP projection)
-    SweepPoint(flow_shift_2=9.0, t_start=0.60, k_skip=3),
-    SweepPoint(flow_shift_2=12.0, t_start=0.60, k_skip=3),
-    SweepPoint(flow_shift_2=12.0, t_start=0.60, k_skip=4),
-)
+DEFAULT_FLOW_SHIFTS_2: tuple[float, ...] = (6.0, 9.0, 12.0, 15.0)
+DEFAULT_T_STARTS: tuple[float, ...] = (0.50, 0.60, 0.70)
+DEFAULT_K_SKIPS: tuple[int, ...] = (3, 5, 6)
 
-FULL_GRID_SWEEP: tuple[SweepPoint, ...] = tuple(
-    SweepPoint(flow_shift_2=fs2, t_start=ts, k_skip=k)
-    for fs2, ts, k in itertools.product((6.0, 9.0, 12.0, 15.0), (0.50, 0.60), (3, 5))
+
+def build_sweep_points(
+    flow_shifts_2: Sequence[float] = DEFAULT_FLOW_SHIFTS_2,
+    t_starts: Sequence[float] = DEFAULT_T_STARTS,
+    k_skips: Sequence[int] = DEFAULT_K_SKIPS,
+) -> tuple[SweepPoint, ...]:
+    """Build full Cartesian product ordered so each row compares flow_shift_2 values."""
+    if not flow_shifts_2 or not t_starts or not k_skips:
+        raise ValueError("flow_shifts_2, t_starts, and k_skips must all be non-empty.")
+    return tuple(
+        SweepPoint(flow_shift_2=float(fs2), t_start=float(ts), k_skip=int(k))
+        for k, ts, fs2 in itertools.product(k_skips, t_starts, flow_shifts_2)
+    )
+
+
+DEFAULT_SWEEP_CONFIGS: tuple[SweepPoint, ...] = build_sweep_points(
+    DEFAULT_FLOW_SHIFTS_2,
+    DEFAULT_T_STARTS,
+    DEFAULT_K_SKIPS,
 )
 
 
 def build_contact_sheet(
-    tiles: Sequence[tuple[str, Image.Image]],
+    tiles: Sequence[tuple[str, Image.Image | None]],
     tile_size: int = 256,
     cols: int = 4,
     padding: int = 12,
@@ -114,6 +124,8 @@ def build_contact_sheet(
     font = ImageFont.load_default()
 
     for idx, (caption, img) in enumerate(tiles):
+        if img is None:
+            continue
         row = idx // cols
         col = idx % cols
         x0 = padding + col * (cell_w + padding)
@@ -125,10 +137,6 @@ def build_contact_sheet(
         canvas.paste(resized, (x0, y0 + header_height))
 
     return canvas
-
-
-def _hd_scale_for_grid(grid_size: int, target_size: int = 512) -> int:
-    return max(1, target_size // grid_size)
 
 
 def create_zip_archive(source_dir: Path, zip_path: Path) -> Path:
@@ -155,7 +163,7 @@ def run_sweep(
     pipeline: Any,
     *,
     grids: Sequence[int] = DEFAULT_GRIDS,
-    prompts_and_seeds: Sequence[tuple[str, int]] = DEFAULT_PROMPTS,
+    prompts_and_seeds: Sequence[tuple[str, int]] = tuple((p, DEFAULT_SEED) for p in DEFAULT_PROMPTS),
     sweep_points: Sequence[SweepPoint] = DEFAULT_SWEEP_CONFIGS,
     out_dir: str | Path = "outputs_flux2_sweep",
     zip_path: str | Path = "papify_flux2_sweep_output.zip",
@@ -163,9 +171,8 @@ def run_sweep(
     cfg_scale: float = 4.0,
     flow_shift_1: float = 3.0,
     negative_prompt: str = "",
-    hd_target_size: int = 512,
     tile_size: int = 256,
-    cols: int = 4,
+    cols: int = 0,
     model_id: str = FLUX2_KLEIN_BASE_MODEL_ID,
 ) -> Path:
     """Execute Stage 1 once per (grid, prompt) and sweep Stage 2 across sweep_points."""
@@ -178,6 +185,8 @@ def run_sweep(
 
     total_stage1 = len(grids) * len(prompts_and_seeds)
     total_stage2 = total_stage1 * len(sweep_points)
+    unique_fs2 = sorted({pt.flow_shift_2 for pt in sweep_points})
+    sheet_cols = max(2, len(unique_fs2)) if cols <= 0 else cols
     print(
         f"Starting FLUX.2 sweep: {len(grids)} grids x {len(prompts_and_seeds)} prompts = "
         f"{total_stage1} Stage 1 runs, {total_stage2} Stage 2 runs ({len(sweep_points)} configs/image).",
@@ -191,7 +200,6 @@ def run_sweep(
         if grid_size not in GRID_PRESETS:
             raise ValueError(f"Unsupported grid size {grid_size}. Choose from {sorted(GRID_PRESETS)}.")
         preset = GRID_PRESETS[grid_size]
-        hd_scale = _hd_scale_for_grid(grid_size, target_size=hd_target_size)
         grid_dir = out_path / f"{grid_size}x{grid_size}"
         grid_dir.mkdir(parents=True, exist_ok=True)
 
@@ -199,9 +207,7 @@ def run_sweep(
             slug = slugify(prompt, max_len=28, default=f"prompt_{p_idx}")
             img_dir = grid_dir / f"{p_idx:02d}_{slug}_s{seed}"
             native_dir = img_dir / "native"
-            hd_dir = img_dir / "hd"
             native_dir.mkdir(parents=True, exist_ok=True)
-            hd_dir.mkdir(parents=True, exist_ok=True)
 
             stage1_cfg = PAPConfig.from_grid_preset(
                 grid_size,
@@ -233,7 +239,7 @@ def run_sweep(
             x0_pil.save(img_dir / "x0_stage1.png", format="PNG")
             print(f"  Stage 1 saved in {s1_elapsed:.1f}s -> {img_dir / 'x0_stage1.png'}", flush=True)
 
-            tiles: list[tuple[str, Image.Image]] = [
+            tiles: list[tuple[str, Image.Image | None]] = [
                 (f"Stage 1 Raw (x0)\n{grid_size}x{grid_size} | seed={seed}", x0_pil),
             ]
             saved_x0_pap = False
@@ -264,19 +270,21 @@ def run_sweep(
                 s2_done += 1
 
                 if not saved_x0_pap:
-                    x0_pap_pil = tensor_to_pil(stage2["image_x0_pap"])
+                    x0_pap_pil = to_native_pixel_art(
+                        tensor_to_pil(stage2["image_x0_pap"]),
+                        pixel_size=preset.pixel_size,
+                    )
                     x0_pap_pil.save(img_dir / "x0_direct_pap.png", format="PNG")
                     tiles.append((f"Direct PAP (x0_pap)\n{preset.default_colors} colors", x0_pap_pil))
+                    while len(tiles) % sheet_cols != 0:
+                        tiles.append(("", None))
                     saved_x0_pap = True
 
                 final_pil = tensor_to_pil(stage2["image_x_end_pap"])
                 native_pil = to_native_pixel_art(final_pil, pixel_size=preset.pixel_size)
-                hd_pil = upscale_nearest(native_pil, scale=hd_scale)
 
                 native_file = native_dir / f"{pt.tag}.png"
-                hd_file = hd_dir / f"{pt.tag}.png"
                 native_pil.save(native_file, format="PNG")
-                hd_pil.save(hd_file, format="PNG")
 
                 tiles.append((pt.label(flow_shift_1), native_pil))
                 manifest.append(
@@ -299,7 +307,6 @@ def run_sweep(
                         "stage1_s": round(s1_elapsed, 2),
                         "stage2_s": round(s2_elapsed, 2),
                         "native_path": native_file.relative_to(out_path).as_posix(),
-                        "hd_path": hd_file.relative_to(out_path).as_posix(),
                     }
                 )
                 print(
@@ -308,7 +315,7 @@ def run_sweep(
                     flush=True,
                 )
 
-            contact = build_contact_sheet(tiles, tile_size=tile_size, cols=cols)
+            contact = build_contact_sheet(tiles, tile_size=tile_size, cols=sheet_cols)
             contact.save(img_dir / "contact_sheet.png", format="PNG")
 
     metadata = {
@@ -342,12 +349,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--model-id", type=str, default=FLUX2_KLEIN_BASE_MODEL_ID, help="Hugging Face model ID or alias.")
     parser.add_argument("--grids", type=int, nargs="+", default=list(DEFAULT_GRIDS), help="Grid presets (default: 64 48 128).")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Shared fixed seed for every prompt and grid (default: 23).")
     parser.add_argument("--num-images", type=int, default=5, help="Number of prompts per grid (max 5 built-in, default: 5).")
     parser.add_argument("--steps", type=int, default=50, help="Total diffusion steps (default: 50).")
     parser.add_argument("--cfg", type=float, default=4.0, help="CFG scale (default: 4.0).")
     parser.add_argument("--flow-shift-1", type=float, default=3.0, help="Stage 1 SD-reference flow shift (default: 3.0).")
     parser.add_argument("--negative-prompt", type=str, default="", help="Shared negative prompt.")
-    parser.add_argument("--full-grid", action="store_true", help="Run full Cartesian sweep (16 configs/image instead of 10).")
+    parser.add_argument(
+        "--flow-shifts-2",
+        type=float,
+        nargs="+",
+        default=list(DEFAULT_FLOW_SHIFTS_2),
+        help="Stage 2 flow_shift_2 values to test (default: 6.0 9.0 12.0 15.0).",
+    )
+    parser.add_argument(
+        "--t-starts",
+        type=float,
+        nargs="+",
+        default=list(DEFAULT_T_STARTS),
+        help="Stage 2 t_start values to test (default: 0.50 0.60 0.70).",
+    )
+    parser.add_argument(
+        "--k-skips",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_K_SKIPS),
+        help="Stage 2 k_skip values to test (default: 3 5 6).",
+    )
     parser.add_argument("--out-dir", type=str, default="outputs_flux2_sweep", help="Output folder before zipping.")
     parser.add_argument("--zip-path", type=str, default="papify_flux2_sweep_output.zip", help="Output ZIP file path.")
     parser.add_argument("--lowvram", action="store_true", help="Force low-VRAM offloading (not needed on L4 24GB).")
@@ -361,8 +389,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
 
     num_images = max(1, min(int(args.num_images), len(DEFAULT_PROMPTS)))
-    prompts_and_seeds = DEFAULT_PROMPTS[:num_images]
-    sweep_points = FULL_GRID_SWEEP if args.full_grid else DEFAULT_SWEEP_CONFIGS
+    prompts_and_seeds = tuple((prompt, int(args.seed)) for prompt in DEFAULT_PROMPTS[:num_images])
+    sweep_points = build_sweep_points(
+        flow_shifts_2=args.flow_shifts_2,
+        t_starts=args.t_starts,
+        k_skips=args.k_skips,
+    )
 
     from papify.core.pipeline import PAPifyPipeline
 
