@@ -232,6 +232,15 @@ def model_defaults_for_choice(choice: str) -> tuple[int, float, int, bool]:
     return spec.default_steps, spec.default_cfg_scale, spec.default_k_skip, spec.supports_t5
 
 
+def model_schedule_defaults_for_choice(choice: str, grid_label: str = "64×64") -> tuple[float, float, float]:
+    """Return (t_start, flow_shift_1, flow_shift_2) defaults for a UI model choice and grid preset."""
+    spec = get_model_spec(resolve_ui_model_id(choice))
+    t_start = spec.default_t_start if spec is not None else 0.6
+    flow_shift_1 = spec.default_flow_shift_1 if spec is not None else 3.0
+    preset = GRID_PRESETS[parse_grid_choice(grid_label)]
+    return float(t_start), float(flow_shift_1), float(preset.flow_shift_2)
+
+
 def should_show_hf_banner(model_id: str, token: str | None) -> bool:
     """Return True only when the selected model is gated and no HF token is available."""
     return model_requires_hf_token(model_id) and (token is None)
@@ -640,6 +649,10 @@ def build_app(
     initial_steps, initial_cfg, initial_k_skip, initial_supports_t5 = model_defaults_for_choice(
         initial_model_label
     )
+    initial_t_start, initial_flow_shift_1, initial_flow_shift_2 = model_schedule_defaults_for_choice(
+        initial_model_label,
+        "64×64",
+    )
 
     is_space = bool(os.environ.get("SPACE_ID"))
     preload_enabled = bool(auto_preload) and not is_space
@@ -684,6 +697,7 @@ def build_app(
         active_model_id: str | None,
         use_t5: bool,
         low_vram: bool,
+        grid_label: str = "64×64",
     ) -> tuple[Any, ...]:
         picked_id, changed = plan_model_selection(
             picked_choice,
@@ -703,6 +717,9 @@ def build_app(
                 gr.update(),
                 gr.update(),
                 gr.update(),
+                gr.update(),
+                gr.update(),
+                gr.update(),
                 status_html_u,
                 btn1_u,
                 btn2_u,
@@ -711,6 +728,10 @@ def build_app(
             )
 
         steps_def, cfg_def, k_skip_def, supports_t5 = model_defaults_for_choice(picked_choice)
+        t_start_def, flow_shift_1_def, flow_shift_2_def = model_schedule_defaults_for_choice(
+            picked_choice,
+            grid_label,
+        )
         active_token = detect_hf_token(hf_token)
         show_banner = should_show_hf_banner(picked_id, active_token)
 
@@ -737,6 +758,9 @@ def build_app(
             steps_def,
             cfg_def,
             k_skip_def,
+            t_start_def,
+            flow_shift_1_def,
+            flow_shift_2_def,
             gr.update(visible=supports_t5, value=bool(use_t5) if supports_t5 else False),
             status_html_u,
             btn1_u,
@@ -1124,7 +1148,7 @@ def build_app(
                 "### Choose Your Diffusion Model\n"
                 "Select a model to load before entering the workspace. "
                 "Nothing downloads until you click **Confirm & Load Model**.\n\n"
-                "- **FLUX.2 Klein Base 4B** — Apache 2.0, **no HF token**, multi-step + CFG (`~16 GB`)\n"
+                "- **FLUX.2 Klein Base 4B** — Apache 2.0, **no HF token**, 50 steps, CFG 4.0, k_skip=5 (`~16 GB`)\n"
                 "- **Lumina-Image 2.0** — Apache 2.0, **no HF token**, lightweight 2.6B (`~10.5 GB`)\n"
                 "- **SD 3.5 Medium** — Paper default, requires free HF token (`~6.8 GB`)"
             )
@@ -1253,9 +1277,25 @@ def build_app(
                                         label="CFG Scale",
                                     )
                                 with gr.Row():
-                                    t_start_in = gr.Slider(minimum=0.1, maximum=1.0, value=0.6, step=0.05, label="t_start")
-                                    flow_shift_1_in = gr.Number(value=3.0, label="flow_shift_1")
-                                    flow_shift_2_in = gr.Number(value=12.0, label="flow_shift_2")
+                                    t_start_in = gr.Slider(
+                                        minimum=0.1,
+                                        maximum=1.0,
+                                        value=initial_t_start,
+                                        step=0.05,
+                                        label="t_start",
+                                    )
+                                    flow_shift_1_in = gr.Number(
+                                        value=initial_flow_shift_1,
+                                        step=0.5,
+                                        label="flow_shift_1",
+                                        info="SD-scale ref — auto-adapted to model native shift/μ",
+                                    )
+                                    flow_shift_2_in = gr.Number(
+                                        value=initial_flow_shift_2,
+                                        step=0.5,
+                                        label="flow_shift_2",
+                                        info="Stage 2 PAP shift — k = shift_2 / shift_1 (Δμ = ln(k) on FLUX)",
+                                    )
                                 with gr.Row():
                                     gif_in = gr.Checkbox(value=False, label="Record Stage 2 GIF")
                                     use_t5_in = gr.Checkbox(
@@ -1498,7 +1538,7 @@ def build_app(
 
         confirm_model_btn.click(
             fn=_on_confirm_model,
-            inputs=[model_choice_in, active_model_state, use_t5_in, low_vram_in],
+            inputs=[model_choice_in, active_model_state, use_t5_in, low_vram_in, grid_in],
             outputs=[
                 active_model_state,
                 model_picker_view,
@@ -1509,6 +1549,9 @@ def build_app(
                 steps_in,
                 cfg_in,
                 k_skip_in,
+                t_start_in,
+                flow_shift_1_in,
+                flow_shift_2_in,
                 use_t5_in,
                 model_status_html,
                 generate_btn,

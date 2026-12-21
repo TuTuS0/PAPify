@@ -298,6 +298,11 @@ def test_model_selector_helpers() -> None:
     assert app.model_defaults_for_choice(app.MODEL_LABEL_LUMINA2) == (30, 4.0, 4, False)
     assert app.model_defaults_for_choice(app.MODEL_LABEL_SD35) == (50, 5.0, 5, True)
 
+    assert app.model_schedule_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN, "64×64") == (0.6, 3.0, 12.0)
+    assert app.model_schedule_defaults_for_choice(app.MODEL_LABEL_FLUX2_KLEIN, "32×32") == (0.6, 3.0, 24.0)
+    assert app.model_schedule_defaults_for_choice(app.MODEL_LABEL_LUMINA2, "64×64") == (0.6, 3.0, 12.0)
+    assert app.model_schedule_defaults_for_choice(app.MODEL_LABEL_SD35, "32×32") == (0.6, 3.0, 24.0)
+
     assert app.should_show_hf_banner(FLUX2_KLEIN_BASE_MODEL_ID, None) is False
     assert app.should_show_hf_banner(LUMINA2_MODEL_ID, None) is False
     assert app.should_show_hf_banner(FLUX2_KLEIN_BASE_MODEL_ID, "hf_tok") is False
@@ -359,6 +364,18 @@ def test_gradio_blocks_three_tabs_if_installed() -> None:
     assert "Confirm & Load Model" in buttons_by_value
     assert "← Back" in buttons_by_value and buttons_by_value["← Back"]["visible"] is False
     assert "Change Model" in buttons_by_value
+
+    props_by_label = {
+        comp.get("props", {}).get("label"): comp.get("props", {})
+        for comp in components
+        if comp.get("props", {}).get("label")
+    }
+    assert props_by_label["Steps"]["value"] == 50
+    assert props_by_label["CFG Scale"]["value"] == 4.0
+    assert props_by_label["k_skip (PAP freq)"]["value"] == 5
+    assert props_by_label["t_start"]["value"] == 0.6
+    assert props_by_label["flow_shift_1"]["value"] == 3.0
+    assert props_by_label["flow_shift_2"]["value"] == 12.0
 
 
 def test_zerogpu_duration_helpers_and_space_startup(monkeypatch: pytest.MonkeyPatch) -> None:
